@@ -64,7 +64,7 @@ def read_workspace_version(root: Path) -> str:
             match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
             if match:
                 return match.group(1)
-    return "0.3.0"
+    return "0.3.1"
 
 
 def normalize_arch(raw_arch: str) -> str:

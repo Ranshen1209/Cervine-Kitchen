@@ -61,6 +61,27 @@ internal fun resolveLiquidTabBarScale(
     return if (scale.isPositiveFinite()) scale else 1f
 }
 
+internal fun resolveLiquidPillOffsetX(
+    tabValue: Float,
+    tabWidth: Float,
+    tabsCount: Int,
+    isLtr: Boolean,
+    panelOffset: Float = 0f,
+): Float {
+    if (!tabValue.isFinite() || !tabWidth.isPositiveFinite() || tabsCount <= 0) {
+        return if (panelOffset.isFinite()) panelOffset else 0f
+    }
+    val clampedValue = tabValue.coerceIn(0f, (tabsCount - 1).toFloat())
+    val base = if (isLtr) {
+        clampedValue * tabWidth
+    } else {
+        ((tabsCount - 1).toFloat() - clampedValue) * tabWidth
+    }
+    val safePanelOffset = if (panelOffset.isFinite()) panelOffset else 0f
+    val total = base + safePanelOffset
+    return if (total.isFinite()) total else 0f
+}
+
 internal data class InteractiveHighlightParams(
     val width: Float,
     val height: Float,

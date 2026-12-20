@@ -5,6 +5,7 @@ import androidx.activity.ComponentDialog
 import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import dev.cervine.kitchen.MainActivity
+import dev.cervine.kitchen.ui.liquid.resolveLiquidPillOffsetX
 import dev.cervine.kitchen.ui.screens.KitchenToolKind
 import dev.cervine.kitchen.ui.screens.ToolPickRequest
 import kotlinx.serialization.encodeToString
@@ -275,6 +276,45 @@ class MiuixRuntimeContractTest {
                 block.contains("""android:name="android.service.quicksettings.action.QS_TILE""""),
             )
         }
+    }
+
+    @Test
+    fun liquidBottomTabsTapGlideIsFlickerFreeAndUsesClippedBorders() {
+        assertEquals(0f, resolveLiquidPillOffsetX(0f, 90f, 4, isLtr = true), 0.001f)
+        assertEquals(270f, resolveLiquidPillOffsetX(3f, 90f, 4, isLtr = true), 0.001f)
+        assertEquals(270f, resolveLiquidPillOffsetX(0f, 90f, 4, isLtr = false), 0.001f)
+        assertEquals(0f, resolveLiquidPillOffsetX(3f, 90f, 4, isLtr = false), 0.001f)
+        assertEquals(95f, resolveLiquidPillOffsetX(1f, 90f, 4, isLtr = true, panelOffset = 5f), 0.001f)
+
+        val liquidDir = File(resolveAppMainDir("java"), "dev/cervine/kitchen/ui/liquid")
+        val tabsSrc = File(liquidDir, "LiquidBottomTabs.kt").readText(Charsets.UTF_8)
+        val gestureSrc = File(liquidDir, "LiquidGestureUtils.kt").readText(Charsets.UTF_8)
+
+        assertTrue(
+            "LiquidBottomTabs must glide tabs via glideToValue without press/lens tree swap",
+            tabsSrc.contains("dampedDragAnimation.glideToValue(") && !tabsSrc.contains("animateToValue("),
+        )
+        assertTrue(
+            "LiquidBottomTabs must not branch idle pill and gesture overlay behind if/else lens toggle",
+            !tabsSrc.contains("isPressOrDragLens"),
+        )
+        assertTrue(
+            "LiquidBottomTabs must use rememberUpdatedState to avoid stale tab callbacks",
+            tabsSrc.contains("rememberUpdatedState(onTabSelected)"),
+        )
+        assertTrue(
+            "LiquidBottomTabs must clip capsule borders so kitchenClippedBorder stays crisp",
+            tabsSrc.contains(".clip(LiquidPillCapsuleShape)\n                .kitchenClippedBorder(") &&
+                tabsSrc.contains("clip = true"),
+        )
+        assertTrue(
+            "DampedDragAnimation must use a critically damped release scale spring (dampingRatio = 1f) to prevent bounce flicker",
+            gestureSrc.contains("private val releaseScaleAnimationSpec = spring(1f,"),
+        )
+        assertTrue(
+            "DampedDragAnimation.glideToValue must not invoke press() or release()",
+            !gestureSrc.substringAfter("fun glideToValue(").substringBefore("private fun updateVelocity").contains("press()"),
+        )
     }
 
     private fun resolveAppMainDir(subDir: String): File {

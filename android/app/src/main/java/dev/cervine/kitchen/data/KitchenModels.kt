@@ -403,7 +403,7 @@ data class KitchenLogEntry(
 data class KitchenUiState(
     val initialized: Boolean = false,
     val initError: String? = null,
-    val engineVersion: String = "0.3.0",
+    val engineVersion: String = "0.3.1",
     val cpuCores: Int = 4,
     val maxThreads: Int = 0,
     val effectiveThreads: Int = 2,
