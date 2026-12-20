@@ -1080,7 +1080,12 @@ fn image_mime_for_path(path: &str) -> &'static str {
 }
 
 fn classify_rel_path(rel_path: &str) -> (String, String) {
-    let parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+    let raw_parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+    let parts: &[&str] = if raw_parts.first() == Some(&"unpacked") && raw_parts.len() > 2 {
+        &raw_parts[1..]
+    } else {
+        &raw_parts
+    };
     let partition = if parts.len() > 1 {
         parts[0].to_string()
     } else {
@@ -1088,7 +1093,7 @@ fn classify_rel_path(rel_path: &str) -> (String, String) {
     };
 
     let mut category = "apk".to_string();
-    for seg in &parts {
+    for seg in parts {
         let lower = seg.to_ascii_lowercase();
         if lower == "priv-app" {
             category = "priv-app".to_string();
@@ -1266,7 +1271,19 @@ pub fn scan_project_apks(project_root: &Path, sink: &dyn ProgressSink) -> CkResu
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            !name.starts_with('.')
+            if name.starts_with('.') {
+                return false;
+            }
+            if e.depth() == 1
+                && e.file_type().is_dir()
+                && matches!(
+                    name.as_ref(),
+                    "source" | "images" | "output" | "dist" | "config" | "META-INF" | "fastboot_scripts"
+                )
+            {
+                return false;
+            }
+            true
         });
 
     for entry in walker.filter_map(Result::ok) {
@@ -1896,5 +1913,28 @@ mod tests {
             .decode(icon_url.trim_start_matches("data:image/png;base64,"))
             .expect("valid base64");
         assert!(decoded.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn scans_layered_unpacked_apks_and_skips_reserved_stages() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let layered_apk = root.join("unpacked/product/priv-app/Demo/Demo.apk");
+        let source_apk = root.join("source/Ignored.apk");
+        let dist_apk = root.join("dist/Ignored.apk");
+        for p in [&layered_apk, &source_apk, &dist_apk] {
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            let axml = build_synthetic_axml("com.cervine.demo", "1.0", 1, 31, 35);
+            let mut zw = ZipWriter::new(File::create(p).expect("create"));
+            zw.start_file("AndroidManifest.xml", SimpleFileOptions::default())
+                .expect("start");
+            zw.write_all(&axml).expect("write");
+            zw.finish().expect("finish");
+        }
+        let items = scan_project_apks(root, &ck_common::NoopSink::new()).expect("scan");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].partition, "product");
+        assert_eq!(items[0].category, "priv-app");
+        assert_eq!(items[0].rel_path, "unpacked/product/priv-app/Demo/Demo.apk");
     }
 }

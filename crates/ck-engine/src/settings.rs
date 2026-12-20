@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "lowercase")]
 pub enum ProjectStructure {
     #[default]
-    Single,
+    Layered,
     Split,
+    Single,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,7 @@ pub struct KitchenSettings {
     pub work_root: String,
     pub project_structure: ProjectStructure,
     pub auto_unpack: bool,
+    pub keep_imported_archive: bool,
     pub selinux_patch: bool,
     pub threads: usize,
     pub external_tools_dir: String,
@@ -54,8 +56,9 @@ impl Default for KitchenSettings {
         let default_work = default_work_root_dir();
         Self {
             work_root: default_work.display().to_string(),
-            project_structure: ProjectStructure::Single,
+            project_structure: ProjectStructure::Layered,
             auto_unpack: false,
+            keep_imported_archive: false,
             selinux_patch: true,
             threads: 0,
             external_tools_dir: String::new(),
@@ -71,6 +74,7 @@ pub struct SettingsPatch {
     pub work_root: Option<String>,
     pub project_structure: Option<ProjectStructure>,
     pub auto_unpack: Option<bool>,
+    pub keep_imported_archive: Option<bool>,
     pub selinux_patch: Option<bool>,
     pub threads: Option<usize>,
     pub external_tools_dir: Option<String>,
@@ -141,6 +145,9 @@ impl KitchenSettings {
         }
         if let Some(auto_unpack) = patch.auto_unpack {
             self.auto_unpack = auto_unpack;
+        }
+        if let Some(keep_imported_archive) = patch.keep_imported_archive {
+            self.keep_imported_archive = keep_imported_archive;
         }
         if let Some(selinux_patch) = patch.selinux_patch {
             self.selinux_patch = selinux_patch;

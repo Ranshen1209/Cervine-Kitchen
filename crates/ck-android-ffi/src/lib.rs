@@ -2,7 +2,8 @@
 
 use ck_common::{sanitize_rel_path, CancelToken, CkError, CkResult, LogLevel, ProgressSink};
 use ck_engine::{
-    project_output_dir, project_work_dir, KitchenEngine, KitchenSettings, SettingsPatch,
+    project_dist_dir, project_output_dir, project_work_dir, KitchenEngine, KitchenSettings,
+    ProjectStructure, SettingsPatch,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -520,45 +521,84 @@ impl KitchenBridge {
         let settings = self.engine.settings();
         let root = project_root(&settings, &project)?;
         let output = project_output_dir(&settings, &project)?;
-        let mut dirs = vec![root.clone()];
+        let dist = project_dist_dir(&settings, &project)?;
+
+        let mut scan_roots: Vec<(&'static str, PathBuf, bool)> = Vec::new();
+        if dist != root {
+            if let Ok(rel) = relative(&root, &dist) {
+                if let Ok(dir) = checked_path(&root, &rel, Access::List) {
+                    if dir.try_exists()? {
+                        scan_roots.push(("dist", dir, true));
+                    }
+                }
+            }
+        }
         if output != root {
-            let dir = checked_path(&root, &relative(&root, &output)?, Access::List)?;
-            if dir.try_exists()? {
-                dirs.push(dir);
+            if let Ok(rel) = relative(&root, &output) {
+                if let Ok(dir) = checked_path(&root, &rel, Access::List) {
+                    if dir.try_exists()? {
+                        scan_roots.push(("output", dir, true));
+                    }
+                }
             }
         }
+        // In legacy Single/Split modes, also include top-level root artifacts (excluding payload.bin).
+        // In Layered mode, source/ and images/ stay separate from final exports in dist/ and output/.
+        if settings.project_structure != ProjectStructure::Layered {
+            scan_roots.push(("work", root.clone(), false));
+        }
+
         let mut files = Vec::new();
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let meta = fs::symlink_metadata(&path)?;
-                if name.starts_with('.') || is_link(&meta) {
-                    continue;
+        for (category, base_dir, recurse) in scan_roots {
+            let mut dirs = vec![base_dir];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let meta = fs::symlink_metadata(&path)?;
+                    if name.starts_with('.') || is_link(&meta) {
+                        continue;
+                    }
+                    if recurse && meta.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if category == "work" {
+                        if !is_artifact(&name) || name.eq_ignore_ascii_case("payload.bin") {
+                            continue;
+                        }
+                    }
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or_default();
+                    files.push(json!({
+                        "name": name,
+                        "absPath": path.display().to_string(),
+                        "relPath": relative(&root, &path)?,
+                        "sizeBytes": meta.len(),
+                        "modifiedEpochSec": modified,
+                        "category": category,
+                    }));
                 }
-                // Only recurse in a dedicated output tree, never into unpacked partitions.
-                if dir != root && meta.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                if !meta.is_file() || (dir == root && !is_artifact(&name)) {
-                    continue;
-                }
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or_default();
-                files.push(json!({
-                    "name": name, "absPath": path.display().to_string(),
-                    "relPath": relative(&root, &path)?, "sizeBytes": meta.len(),
-                    "modifiedEpochSec": modified,
-                }));
             }
         }
-        files.sort_by(|a, b| a["relPath"].as_str().cmp(&b["relPath"].as_str()));
+        let rank = |cat: &str| match cat {
+            "dist" => 0u8,
+            "output" => 1u8,
+            _ => 2u8,
+        };
+        files.sort_by(|a, b| {
+            rank(a["category"].as_str().unwrap_or(""))
+                .cmp(&rank(b["category"].as_str().unwrap_or("")))
+                .then_with(|| a["relPath"].as_str().cmp(&b["relPath"].as_str()))
+        });
         encode(files)
     }
 

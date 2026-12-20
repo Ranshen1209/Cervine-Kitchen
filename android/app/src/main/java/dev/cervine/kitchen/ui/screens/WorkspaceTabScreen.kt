@@ -70,8 +70,10 @@ import dev.cervine.kitchen.ui.theme.LocalKitchenColors
 
 private enum class PartitionFilter(val label: String) {
     ALL("全部"),
+    SOURCE("源目录"),
+    IMAGES("镜像"),
     UNPACKED("已解包"),
-    IMAGE("镜像"),
+    OUTPUT("输出"),
 }
 
 private val PARTITION_FILTER_OPTIONS = PartitionFilter.entries.map { it to it.label }
@@ -122,8 +124,10 @@ fun WorkspaceTabScreen(
     val filteredPartitions = remember(state.partitions, partitionFilter) {
         when (partitionFilter) {
             PartitionFilter.ALL -> state.partitions
+            PartitionFilter.SOURCE -> state.partitions.filter { it.resolvedStage == "source" }
+            PartitionFilter.IMAGES -> state.partitions.filter { !it.isUnpackedDir && it.resolvedStage != "output" && it.resolvedStage != "source" }
             PartitionFilter.UNPACKED -> state.partitions.filter { it.isUnpackedDir }
-            PartitionFilter.IMAGE -> state.partitions.filter { !it.isUnpackedDir }
+            PartitionFilter.OUTPUT -> state.partitions.filter { it.resolvedStage == "output" || it.inOutput }
         }
     }
 
@@ -216,6 +220,7 @@ fun WorkspaceTabScreen(
                         browserInitialPath = ""
                         browserOpen = true
                     },
+                    onCopyText = onCopyText,
                 )
             }
 
@@ -313,17 +318,16 @@ fun WorkspaceTabScreen(
             } else {
                 items(
                     items = filteredPartitions,
-                    key = { entry -> "${entry.inOutput}:${entry.kind}:${entry.fileName}" },
+                    key = { entry -> "${entry.resolvedStage}:${entry.inOutput}:${entry.kind}:${entry.fileName}" },
                 ) { part ->
                     PartitionRowCard(
                         partition = part,
                         taskBusy = taskBusy,
                         onUnpack = {
-                            val spec = part.fileName.ifBlank { part.name }
-                            actions.unpackPartitions(UnpackRequestDto(partitions = listOf(spec)))
+                            actions.unpackPartitions(UnpackRequestDto(partitions = listOf(part.entrySpec)))
                         },
                         onBrowse = {
-                            browserInitialPath = part.name
+                            browserInitialPath = part.browseRelPath
                             browserOpen = true
                         },
                         onInspect = { detailPartition = part },
@@ -400,7 +404,7 @@ fun WorkspaceTabScreen(
         show = deletePartitionTarget != null,
         title = "删除分区",
         message = activeDeletePartition?.let { part ->
-            "删除“${if (part.inOutput) "output/" else ""}${part.fileName}”（${formatBytes(part.sizeBytes)}）？不可恢复。"
+            "删除“${part.entrySpec}”（${formatBytes(part.sizeBytes)}）？不可恢复。"
         }.orEmpty(),
         confirmText = "删除",
         danger = true,
@@ -411,7 +415,7 @@ fun WorkspaceTabScreen(
                 if (detailPartition == target) {
                     detailPartition = null
                 }
-                state.activeProject?.let { actions.deletePartitionEntry(it, target.fileName, target.inOutput) }
+                state.activeProject?.let { actions.deletePartitionEntry(it, target.entrySpec, target.inOutput) }
             }
         },
         onDismiss = { deletePartitionTarget = null },
@@ -425,7 +429,7 @@ fun WorkspaceTabScreen(
         actions = actions,
         onBrowsePartition = { part ->
             detailPartition = null
-            browserInitialPath = part.name
+            browserInitialPath = part.browseRelPath
             browserOpen = true
         },
         onExportImage = onRequestExportFile,
@@ -441,6 +445,7 @@ fun WorkspaceTabScreen(
             show = browserOpen,
             initialRelPath = browserInitialPath,
             activeProject = state.activeProject,
+            projectWorkPath = state.projectDetail?.workPath.orEmpty(),
             actions = actions,
             onCopyText = onCopyText,
             onDismiss = { browserOpen = false },
@@ -471,6 +476,7 @@ private fun ProjectSwitcherCard(
     onOpenApkManager: () -> Unit,
     onOpenLogDrawer: () -> Unit,
     onBrowseRoot: () -> Unit,
+    onCopyText: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
     val activeProject = state.activeProject
@@ -534,6 +540,94 @@ private fun ProjectSwitcherCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+
+        val projectWorkPath = state.projectDetail?.workPath?.takeIf { it.isNotBlank() }
+            ?: state.projects.firstOrNull { it.name == activeProject }?.path?.takeIf { it.isNotBlank() }
+        if (hasProject && projectWorkPath != null) {
+            Spacer(Modifier.height(10.dp))
+            KitchenInsetPanel(contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "项目绝对路径（供 Root / MT 管理器访问）",
+                            color = c.textMuted,
+                            fontSize = 11.sp,
+                        )
+                        Text(
+                            text = projectWorkPath,
+                            color = c.text,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    KitchenIconButton(
+                        icon = KitchenIcons.Copy,
+                        contentDescription = "复制项目路径",
+                        sizeDp = 32,
+                        onClick = { onCopyText(projectWorkPath) },
+                    )
+                }
+                val quickDirs = buildList {
+                    val detail = state.projectDetail
+                    if (!detail?.sourcePath.isNullOrBlank() && detail!!.sourcePath != projectWorkPath) {
+                        add("source/" to detail.sourcePath)
+                    }
+                    if (!detail?.imagesPath.isNullOrBlank() && detail!!.imagesPath != projectWorkPath) {
+                        add("images/" to detail.imagesPath)
+                    }
+                    if (!detail?.unpackedPath.isNullOrBlank() && detail!!.unpackedPath != projectWorkPath) {
+                        add("unpacked/" to detail.unpackedPath)
+                    }
+                    if (!detail?.outputPath.isNullOrBlank() && detail!!.outputPath != projectWorkPath) {
+                        add("output/" to detail.outputPath)
+                    }
+                    if (!detail?.distPath.isNullOrBlank() && detail!!.distPath != projectWorkPath) {
+                        add("dist/" to detail.distPath)
+                    }
+                }
+                if (quickDirs.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    FadingHorizontalRow(spacing = 6.dp, fadeWidth = 14.dp) {
+                        quickDirs.forEach { (dirLabel, dirPath) ->
+                            val chipShape = RoundedRectangle(8.dp)
+                            Row(
+                                modifier = Modifier
+                                    .clip(chipShape)
+                                    .background(c.tonal, chipShape)
+                                    .clickable { onCopyText(dirPath) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = KitchenIcons.Copy,
+                                    contentDescription = null,
+                                    tint = c.textMuted,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                                Text(
+                                    text = dirLabel,
+                                    color = c.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         Spacer(Modifier.height(12.dp))
 
@@ -1117,11 +1211,18 @@ private fun PartitionRowCard(
             if (partition.hasFileContexts) {
                 KitchenPill(text = "contexts", tone = BadgeTone.ACCENT, mono = true)
             }
+            KitchenPill(
+                text = partition.stageLabel,
+                tone = when (partition.resolvedStage) {
+                    "source" -> BadgeTone.WARNING
+                    "output" -> BadgeTone.INFO
+                    "unpacked" -> BadgeTone.SUCCESS
+                    else -> BadgeTone.NEUTRAL
+                },
+                mono = partition.stageLabel.endsWith("/"),
+            )
             if (!partition.fsTypeHint.isNullOrBlank()) {
                 KitchenPill(text = partition.fsTypeHint.uppercase(), tone = BadgeTone.NEUTRAL, mono = true)
-            }
-            if (partition.inOutput) {
-                KitchenPill(text = "输出区", tone = BadgeTone.NEUTRAL)
             }
         }
 

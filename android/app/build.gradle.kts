@@ -16,8 +16,8 @@ android {
         applicationId = "dev.cervine.kitchen"
         minSdk = 31
         targetSdk = 36
-        versionCode = 301
-        versionName = "0.3.1"
+        versionCode = 302
+        versionName = "0.3.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

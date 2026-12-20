@@ -363,6 +363,9 @@ pub enum ProjectCmd {
         /// Automatically unpack imported artifacts after copying/extracting.
         #[arg(long = "auto-unpack")]
         auto_unpack: bool,
+        /// Keep a copy of the original imported firmware archive in `source/`.
+        #[arg(long = "keep-source-archive")]
+        keep_source_archive: bool,
     },
 
     /// Unpack partition images or containers inside a project.
@@ -515,6 +518,9 @@ pub enum ProjectCmd {
         /// Size threshold in MiB above which hybrid mode Zstd-compresses `.img` files.
         #[arg(long = "zstd-threshold-mb", default_value_t = 200)]
         zstd_threshold_mb: u64,
+        /// Optional comma-separated list of exact image entries to include (e.g. `out/super.img,images/boot.img`).
+        #[arg(long, value_delimiter = ',')]
+        images: Vec<String>,
     },
 
     /// Synchronize `<part>_fs_config` and `<part>_file_contexts` for project partitions.

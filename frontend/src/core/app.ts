@@ -14,6 +14,7 @@ import type {
   ServerEvent,
   Settings,
   ToolchainEntry,
+  UpdateState,
   WorkspaceSummary,
 } from './types';
 
@@ -29,6 +30,7 @@ export interface AppState {
   backend: BackendState;
   socket: StreamState;
   health: HealthInfo | null;
+  update: UpdateState | null;
   settings: Settings | null;
   toolchains: ToolchainEntry[] | null;
   projects: ProjectSummary[];
@@ -49,6 +51,7 @@ function initialState(): AppState {
     backend: 'unknown',
     socket: 'closed',
     health: null,
+    update: null,
     settings: null,
     toolchains: null,
     projects: [],
@@ -73,6 +76,7 @@ export class AppController {
   readonly logs = new LogBuffer(2000);
   private stream: EventStream | null = null;
   private refreshing: Promise<void> | null = null;
+  private updatePollTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     readonly api: Api,
@@ -84,6 +88,93 @@ export class AppController {
     this.log('info', 'Cervine Kitchen 工作台已启动');
     this.connectEvents();
     await this.refreshAll();
+    if (this.store.get().backend === 'online') {
+      void this.checkUpdates(true);
+    }
+  }
+
+  /* ---------------------------------------------------------- Updater */
+
+  async checkUpdates(silent = false): Promise<UpdateState | null> {
+    try {
+      const state = await this.api.updateCheck();
+      this.store.set({ update: state });
+      this.syncUpdatePolling(state);
+      if (state.status === 'available' || state.status === 'ready') {
+        const ver = state.latestVersion ? `v${state.latestVersion}` : '新版本';
+        this.log('info', `发现 Cervine Kitchen 更新：${ver}`);
+        this.notify(`发现新版本 ${ver}，可在“设置”中下载安装`, 'info');
+      } else if (!silent && state.status === 'up_to_date') {
+        this.notify(`当前已是最新版本 v${state.currentVersion}`, 'success');
+      }
+      return state;
+    } catch (err) {
+      if (!silent) this.reportError('检查更新失败', err);
+      return null;
+    }
+  }
+
+  async downloadUpdate(): Promise<void> {
+    try {
+      const state = await this.api.updateDownload();
+      this.store.set({ update: state });
+      this.syncUpdatePolling(state);
+      this.log('info', `开始下载更新 ${state.fileName ?? ''}`);
+    } catch (err) {
+      this.reportError('启动更新下载失败', err);
+    }
+  }
+
+  async cancelUpdateDownload(): Promise<void> {
+    try {
+      const state = await this.api.updateCancel();
+      this.store.set({ update: state });
+      this.syncUpdatePolling(state);
+      this.notify('已取消更新下载', 'warning');
+    } catch (err) {
+      this.reportError('取消更新失败', err);
+    }
+  }
+
+  async applyUpdate(): Promise<void> {
+    try {
+      const res = await this.api.updateApply();
+      this.log('info', res.message);
+      this.notify(res.message, 'success');
+    } catch (err) {
+      this.reportError('应用更新失败', err);
+    }
+  }
+
+  private syncUpdatePolling(state: UpdateState): void {
+    const active = state.status === 'downloading' || state.status === 'verifying';
+    if (active && !this.updatePollTimer) {
+      this.updatePollTimer = setInterval(() => {
+        void this.api
+          .updateStatus()
+          .then((next) => {
+            this.store.set({ update: next });
+            if (next.status !== 'downloading' && next.status !== 'verifying') {
+              this.stopUpdatePolling();
+              if (next.status === 'ready') {
+                this.notify('更新包已通过 SHA-256 校验，可立即安装', 'success');
+              } else if (next.status === 'error' && next.error) {
+                this.notify(`更新下载失败：${next.error}`, 'danger');
+              }
+            }
+          })
+          .catch(() => this.stopUpdatePolling());
+      }, 400);
+    } else if (!active) {
+      this.stopUpdatePolling();
+    }
+  }
+
+  private stopUpdatePolling(): void {
+    if (this.updatePollTimer) {
+      clearInterval(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
   }
 
   toast(message: string, tone: Tone = 'info'): void {

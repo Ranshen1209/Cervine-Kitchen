@@ -1,6 +1,7 @@
 //! Axum 0.8 HTTP + WebSocket API server implementing `docs/API_CONTRACT.md`,
 //! plus static UI asset serving (optional `embed-ui` or runtime `ServeDir` fallback).
 
+use crate::updater::{ApplyUpdateResult, UpdateManager, UpdateStateSnapshot};
 use crate::window::{WindowCommand, WindowController};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -47,6 +48,7 @@ pub struct AppState {
     pub frameless: bool,
     pub window: Option<WindowController>,
     pub static_dir: Option<PathBuf>,
+    pub updater: Arc<UpdateManager>,
 }
 
 impl AppState {
@@ -56,11 +58,22 @@ impl AppState {
         window: Option<WindowController>,
         static_dir: Option<PathBuf>,
     ) -> Self {
+        Self::with_updater(engine, frameless, window, static_dir, Arc::new(UpdateManager::new()))
+    }
+
+    pub fn with_updater(
+        engine: Arc<KitchenEngine>,
+        frameless: bool,
+        window: Option<WindowController>,
+        static_dir: Option<PathBuf>,
+        updater: Arc<UpdateManager>,
+    ) -> Self {
         Self {
             engine,
             frameless,
             window,
             static_dir,
+            updater,
         }
     }
 }
@@ -362,11 +375,23 @@ struct PartitionEntryQuery {
     #[serde(alias = "in_output")]
     in_output: Option<bool>,
     exact: Option<bool>,
+    stage: Option<String>,
 }
 
 impl PartitionEntryQuery {
     fn use_exact(&self) -> bool {
-        self.exact.unwrap_or(false) || self.in_output.is_some()
+        self.exact.unwrap_or(false)
+            || self.in_output.is_some()
+            || self.stage.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn target_spec(&self, part: &str) -> String {
+        if let Some(stage) = self.stage.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !part.contains('/') {
+                return format!("{stage}/{part}");
+            }
+        }
+        part.to_string()
     }
 }
 
@@ -552,6 +577,12 @@ pub fn build_router(state: AppState, options: ServerOptions) -> Router {
         .route("/api/window/action", post(window_action))
         .route("/api/dialog/pick", post(dialog_pick))
         .route("/api/shell/open-path", post(shell_open_path))
+        // 1b. In-App Auto-Updater
+        .route("/api/update/status", get(update_status))
+        .route("/api/update/check", post(update_check))
+        .route("/api/update/download", post(update_download))
+        .route("/api/update/cancel", post(update_cancel))
+        .route("/api/update/apply", post(update_apply))
         // 2. Settings & Toolchain
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/toolchains", get(list_toolchains))
@@ -905,7 +936,8 @@ async fn partition_details(
     let engine = Arc::clone(&state.engine);
     let details = run_blocking(move || {
         if query.use_exact() {
-            engine.inspect_partition_entry_details(&name, &part, query.in_output)
+            let spec = query.target_spec(&part);
+            engine.inspect_partition_entry_details(&name, &spec, query.in_output)
         } else {
             engine.inspect_partition_details(&name, &part)
         }
@@ -923,7 +955,8 @@ async fn delete_partition(
     let engine = Arc::clone(&state.engine);
     run_blocking(move || {
         if query.use_exact() {
-            engine.delete_partition_entry(&name, &part, query.in_output)
+            let spec = query.target_spec(&part);
+            engine.delete_partition_entry(&name, &spec, query.in_output)
         } else {
             engine.delete_partition(&name, &part)
         }
@@ -1327,6 +1360,39 @@ async fn handle_mcp(
 
 async fn ws_events(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+}
+
+async fn update_status(State(state): State<AppState>) -> Json<UpdateStateSnapshot> {
+    Json(state.updater.snapshot())
+}
+
+async fn update_check(State(state): State<AppState>) -> ApiResult<UpdateStateSnapshot> {
+    state
+        .updater
+        .check()
+        .await
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+async fn update_download(State(state): State<AppState>) -> ApiResult<UpdateStateSnapshot> {
+    state
+        .updater
+        .start_download()
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+async fn update_cancel(State(state): State<AppState>) -> Json<UpdateStateSnapshot> {
+    Json(state.updater.cancel_download())
+}
+
+async fn update_apply(State(state): State<AppState>) -> ApiResult<ApplyUpdateResult> {
+    state
+        .updater
+        .apply(state.window.clone())
+        .map(Json)
+        .map_err(ApiError::bad_request)
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {

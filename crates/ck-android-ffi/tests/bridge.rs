@@ -188,14 +188,14 @@ fn editor_limits_sorted_entries_traversal_and_split_outputs() {
     write("output/sub/rom.zip", "zip").unwrap();
     let files = parse(b.list_output_files_json("rom".into()));
     assert_eq!(files.as_array().unwrap().len(), 2);
-    assert_eq!(files[0]["relPath"], "boot.img");
-    assert_eq!(files[1]["relPath"], "output/sub/rom.zip");
+    assert_eq!(files[0]["relPath"], "output/sub/rom.zip");
+    assert_eq!(files[1]["relPath"], "boot.img");
     assert_eq!(
-        Path::new(files[1]["absPath"].as_str().unwrap()),
+        Path::new(files[0]["absPath"].as_str().unwrap()),
         root.join("output/sub/rom.zip")
     );
-    assert_eq!(files[1]["sizeBytes"], 3);
-    assert!(files[1]["modifiedEpochSec"].as_u64().unwrap() > 0);
+    assert_eq!(files[0]["sizeBytes"], 3);
+    assert!(files[0]["modifiedEpochSec"].as_u64().unwrap() > 0);
     b.delete_workspace_entry("rom".into(), "system".into())
         .unwrap();
     assert!(!root.join("system").exists());
@@ -252,8 +252,14 @@ fn link_targets_are_never_opened_or_deleted() {
         assert!(status.status.success(), "{status:?}");
     }
     let entries = parse(b.list_dir_entries_json("rom".into(), "".into()));
-    assert_eq!(entries[1]["isSymlink"], true);
-    assert!(entries[1]["symlinkTarget"].is_string());
+    let link_entry = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "link")
+        .expect("expected link entry");
+    assert_eq!(link_entry["isSymlink"], true);
+    assert!(link_entry["symlinkTarget"].is_string());
     assert!(b
         .list_dir_entries_json("rom".into(), "link".into())
         .is_err());
@@ -325,13 +331,14 @@ fn erofs_round_trip_cancellation_cleanup_and_export() {
         .unpack_partitions(
             "unpack".into(),
             "rom".into(),
-            r#"{"partitions":["system.img"]}"#.into(),
+            r#"{"partitions":["out/system.img"]}"#.into(),
             events.clone(),
         )
         .unwrap();
     assert!(!unpacked.is_empty());
     assert_eq!(
-        b.read_text_file("rom".into(), rel.into(), 20000).unwrap(),
+        b.read_text_file("rom".into(), "unpacked/system/etc/build.prop".into(), 20000)
+            .unwrap(),
         payload
     );
     let progress = events.progress.lock().clone();
@@ -353,6 +360,21 @@ fn erofs_round_trip_cancellation_cleanup_and_export() {
         .pack_rom_zip("zip".into(), "rom".into(), "{}".into(), events.clone())
         .unwrap();
     assert!(Path::new(&zip).is_file());
+    assert!(Path::new(&zip).starts_with(dir.path().join("work/rom/dist")));
+    let outputs = parse(b.list_output_files_json("rom".into()));
+    let outputs_arr = outputs.as_array().unwrap();
+    assert_eq!(outputs_arr[0]["category"], "dist");
+    assert!(outputs_arr.iter().any(|e| e["category"] == "output" && e["absPath"] == packed[0]));
+    // Source / stock images must not leak into export center in Layered mode
+    fs::write(dir.path().join("work/rom/source/payload.bin"), b"CrAU").unwrap();
+    fs::write(dir.path().join("work/rom/images/boot.img"), b"boot").unwrap();
+    let outputs_after = parse(b.list_output_files_json("rom".into()));
+    assert!(outputs_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| !e["relPath"].as_str().unwrap().starts_with("source/")
+            && !e["relPath"].as_str().unwrap().starts_with("images/")));
     b.delete_partition("rom".into(), "system".into()).unwrap();
     assert!(!Path::new(&packed[0]).exists());
 }

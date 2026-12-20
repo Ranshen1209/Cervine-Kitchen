@@ -258,25 +258,88 @@ function matchesQuery(haystack: readonly (string | null | undefined)[], query: s
   return terms.every((t) => text.includes(t));
 }
 
-/** Location-aware unique key matching ck-engine split_location ("out/<fileName>" or "work/<fileName>"). */
-export function partitionEntryKey(p: Pick<PartitionEntry, 'inOutput' | 'fileName' | 'name'>): string {
-  return `${p.inOutput ? 'out' : 'work'}/${p.fileName || p.name}`;
+/** Stage-aware unique key matching ck-engine parse_stage_spec ("source/...", "images/...", "unpacked/...", "out/...", "work/..."). */
+export function partitionEntryKey(p: Pick<PartitionEntry, 'inOutput' | 'fileName' | 'name' | 'stage'>): string {
+  const leaf = p.fileName || p.name;
+  switch (p.stage) {
+    case 'source':
+      return `source/${leaf}`;
+    case 'images':
+      return `images/${leaf}`;
+    case 'unpacked':
+      return `unpacked/${leaf}`;
+    case 'output':
+      return `out/${leaf}`;
+    case 'work':
+      return `work/${leaf}`;
+    default:
+      return `${p.inOutput ? 'out' : 'work'}/${leaf}`;
+  }
 }
 
-/** Candidate files counted in ROM ZIP packaging preview for single or split workspace structure. */
+export const PARTITION_STAGE_LABELS: Record<string, string> = {
+  source: '源目录 source/',
+  images: '镜像 images/',
+  unpacked: '已解包 unpacked/',
+  output: '输出 output/',
+  work: '工作区',
+};
+
+const ZIP_ARCHIVE_EXTS = ['.zip', '.tgz', '.tar', '.tar.gz', '.tar.xz', '.tar.zst', '.tar.bz2', '.7z', '.ozip'];
+
+/** Returns true if an entry is a packable partition image candidate for ROM ZIP packaging. */
+export function isZipCandidate(p: PartitionEntry, projectName?: string | null): boolean {
+  if (p.kind === 'directory' || p.kind === 'payload' || p.format === 'payload') return false;
+  const lower = (p.fileName || p.name).toLowerCase();
+  if (lower === 'payload.bin') return false;
+  if (ZIP_ARCHIVE_EXTS.some((ext) => lower.endsWith(ext))) return false;
+  if (projectName && lower === `${projectName.toLowerCase()}_rom.zip`) return false;
+  return true;
+}
+
+/** Candidate files auto-selected in ROM ZIP packaging for layered, split, or single workspace structure. */
 export function selectZipPreviewEntries(
   partitions: readonly PartitionEntry[],
   structure: ProjectStructure | null | undefined,
   projectName?: string | null,
 ): PartitionEntry[] {
-  const mode: ProjectStructure = structure ?? (partitions.some((p) => p.inOutput) ? 'split' : 'single');
-  const defaultZipName = projectName ? `${projectName.toLowerCase()}_rom.zip` : null;
-  return partitions.filter((p) => {
-    if (mode === 'split' ? !p.inOutput : p.inOutput) return false;
-    if (p.kind === 'directory' || p.kind === 'payload' || p.format === 'payload') return false;
-    if (defaultZipName && (p.fileName || p.name).toLowerCase() === defaultZipName) return false;
-    return true;
-  });
+  const hasLayered = partitions.some((p) => p.stage === 'source' || p.stage === 'images' || p.stage === 'unpacked');
+  const mode: ProjectStructure = structure ?? (hasLayered ? 'layered' : partitions.some((p) => p.inOutput) ? 'split' : 'single');
+  const dynamicSet = new Set<string>(DYNAMIC_PARTITION_NAMES);
+
+  let selected: PartitionEntry[];
+  if (mode === 'layered') {
+    const seen = new Set<string>();
+    const out: PartitionEntry[] = [];
+    const pickStage = (pred: (p: PartitionEntry) => boolean): void => {
+      for (const p of partitions) {
+        if (!pred(p) || !isZipCandidate(p, projectName)) continue;
+        const partKey = p.name.toLowerCase();
+        if (!seen.has(partKey)) {
+          seen.add(partKey);
+          out.push(p);
+        }
+      }
+    };
+    pickStage((p) => p.stage === 'output' || p.inOutput);
+    pickStage((p) => p.stage === 'images');
+    pickStage((p) => (!p.stage || p.stage === 'work') && !p.inOutput);
+    if (out.length === 0) {
+      pickStage((p) => p.stage === 'source');
+    }
+    selected = out;
+  } else {
+    selected = partitions.filter((p) => {
+      if (mode === 'split' ? !p.inOutput : p.inOutput) return false;
+      return isZipCandidate(p, projectName);
+    });
+  }
+
+  const hasSuper = selected.some((p) => (p.fileName || p.name).toLowerCase() === 'super.img');
+  if (hasSuper) {
+    selected = selected.filter((p) => !dynamicSet.has(stripSlotSuffix(p.name.toLowerCase())));
+  }
+  return selected;
 }
 
 export function filterPartitions(parts: readonly PartitionEntry[], query: string): PartitionEntry[] {

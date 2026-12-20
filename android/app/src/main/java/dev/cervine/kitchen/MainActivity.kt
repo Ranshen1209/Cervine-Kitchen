@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
     private var widgetPinFocusLost = false
 
     private var pendingExportAbsPath: String? = null
+    private var pendingInstallApkPath: String? = null
     private var pendingTool: ToolPickRequest? = null
     private var toolResult by mutableStateOf<ToolPickResult?>(null)
 
@@ -125,6 +126,16 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult(),
     ) {
         schedulePermissionRefreshBurst()
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val pendingApk = pendingInstallApkPath
+        pendingInstallApkPath = null
+        if (!pendingApk.isNullOrBlank() && packageManager.canRequestPackageInstalls()) {
+            launchVerifiedApkInstall(pendingApk)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -252,6 +263,9 @@ class MainActivity : ComponentActivity() {
                             iconRes = R.drawable.ic_widget_tools,
                             onResult = { msg -> repository.emitToast(msg) },
                         )
+                    },
+                    onInstallUpdateApk = { apkPath ->
+                        installUpdateApk(apkPath)
                     },
                 )
 
@@ -502,6 +516,52 @@ class MainActivity : ComponentActivity() {
                     Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                 )
             }
+        }
+    }
+
+    private fun installUpdateApk(apkPath: String) {
+        val repo = CervineKitchenApp.from(this).repository
+        val update = repo.uiState.value.appUpdate
+        val file = File(apkPath)
+        val expectedSha = update.sha256
+        val expectedSize = update.sizeBytes
+        if (!file.isFile || expectedSha.isNullOrBlank() || expectedSize <= 0L ||
+            !dev.cervine.kitchen.data.KitchenUpdateManager.verifyFileIntegrity(file, expectedSize, expectedSha)
+        ) {
+            repo.emitToast("安装包校验失败或文件不存在，请重新下载")
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = apkPath
+            repo.emitToast("请先开启“允许安装未知应用”权限")
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            )
+            runCatching { unknownSourcesLauncher.launch(intent) }
+                .onFailure { repo.emitToast("无法打开安装权限设置页面") }
+            return
+        }
+        launchVerifiedApkInstall(apkPath)
+    }
+
+    private fun launchVerifiedApkInstall(apkPath: String) {
+        val repo = CervineKitchenApp.from(this).repository
+        val file = File(apkPath)
+        if (!file.isFile) {
+            repo.emitToast("安装包文件不存在，请重新下载")
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }.onFailure { err ->
+            repo.emitToast("无法启动安装器: ${err.message ?: "未知错误"}")
         }
     }
 

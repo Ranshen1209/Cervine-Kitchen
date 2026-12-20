@@ -2,6 +2,7 @@ import { formatBytes, formatDateTime } from '../core/format';
 import {
   filterPartitions,
   PARTITION_KIND_LABELS,
+  PARTITION_STAGE_LABELS,
   partitionEntryKey,
   partitionPrimaryAction,
   pruneSelection,
@@ -26,7 +27,7 @@ import {
   type BadgeTone,
 } from '../ui/controls';
 import { confirmDialog, formDialog, formError } from '../ui/dialog';
-import { h, setChildren, setText } from '../ui/dom';
+import { copyText, h, setChildren, setText } from '../ui/dom';
 import { icon } from '../ui/icons';
 import type { View, ViewContext } from './context';
 import { openPackDialog } from './packDialog';
@@ -50,6 +51,14 @@ const UNPACK_SOURCES: readonly { value: UnpackSourceKind; label: string }[] = [
   { value: 'super', label: 'super.img' },
   { value: 'update_app', label: 'UPDATE.APP' },
 ];
+
+const STAGE_TONE: Record<string, BadgeTone> = {
+  source: 'warning',
+  images: 'neutral',
+  unpacked: 'accent',
+  output: 'info',
+  work: 'neutral',
+};
 
 export function createProjectsView(ctx: ViewContext): View {
   const { app } = ctx;
@@ -120,6 +129,17 @@ export function createProjectsView(ctx: ViewContext): View {
     onChange: (v) => (unpackSource = v),
     className: 'ck-source-select',
   });
+  const unpackDeleteCheck = checkbox({
+    label: '解包后删除源镜像或容器',
+    checked: false,
+    onChange: () => undefined,
+  });
+  const unpackDeleteWrap = h(
+    'label',
+    { class: 'ck-inline-check', attrs: { title: '解包成功后自动删除源容器（如 payload.bin / super.img）以节省空间' } },
+    unpackDeleteCheck,
+    h('span', { text: '解包后删源' }),
+  );
   const unpackBtn = button({ icon: 'unpack', label: '解包所选', variant: 'primary', size: 'sm', onClick: () => void unpackSelected() });
   const packBtn = button({ icon: 'pack', label: '打包所选', size: 'sm', onClick: () => void packSelected() });
   const patchBtn = button({ icon: 'wand', label: '修补元数据', size: 'sm', onClick: () => void patchSelected() });
@@ -129,7 +149,7 @@ export function createProjectsView(ctx: ViewContext): View {
     { class: 'ck-actionbar' },
     selectedLabel,
     h('span', { class: 'ck-spacer' }),
-    h('div', { class: 'ck-actionbar-group' }, sourceSelect.el, unpackBtn),
+    h('div', { class: 'ck-actionbar-group' }, sourceSelect.el, unpackDeleteWrap, unpackBtn),
     packBtn,
     patchBtn,
     deleteBtn,
@@ -272,6 +292,13 @@ export function createProjectsView(ctx: ViewContext): View {
           h(
             'div',
             { class: 'ck-project-actions' },
+            button({
+              icon: 'copy',
+              size: 'sm',
+              variant: 'ghost',
+              title: `复制 ${p.name} 路径`,
+              onClick: () => void copyText(p.path).then((ok) => app.toast(ok ? '项目路径已复制' : '复制失败', ok ? 'success' : 'warning')),
+            }),
             button({ icon: 'edit', size: 'sm', variant: 'ghost', title: `重命名 ${p.name}`, onClick: () => void renameProject(p) }),
             button({ icon: 'trash', size: 'sm', variant: 'ghost', title: `删除 ${p.name}`, onClick: () => void deleteProject(p) }),
           ),
@@ -349,7 +376,14 @@ export function createProjectsView(ctx: ViewContext): View {
       h('td', { class: 'cv-muted', text: PARTITION_KIND_LABELS[p.kind] ?? p.kind }),
       h('td', { class: 'col-num tabular-nums', text: formatBytes(p.sizeBytes) }),
       h('td', null, p.kind === 'directory' ? metaBadges(p) : h('span', { class: 'cv-muted', text: '--' })),
-      h('td', null, p.inOutput ? badge('输出', 'info') : badge('工作区', 'neutral')),
+      h(
+        'td',
+        null,
+        badge(
+          (p.stage && PARTITION_STAGE_LABELS[p.stage]) || (p.inOutput ? '输出' : '工作区'),
+          (p.stage && STAGE_TONE[p.stage]) || (p.inOutput ? 'info' : 'neutral'),
+        ),
+      ),
       h(
         'td',
         { class: 'col-actions' },
@@ -422,7 +456,11 @@ export function createProjectsView(ctx: ViewContext): View {
     const project = app.requireProject();
     if (!project || names.length === 0) return;
     await app.submitJob(names.length === 1 ? `解包 ${names[0]}` : `解包 ${names.length} 个镜像`, () =>
-      app.api.unpack(project, { partitions: names, sourceKind: unpackSource }),
+      app.api.unpack(project, {
+        partitions: names,
+        sourceKind: unpackSource,
+        deleteSource: unpackDeleteCheck.checked || undefined,
+      }),
     );
   }
 
@@ -472,7 +510,7 @@ export function createProjectsView(ctx: ViewContext): View {
     const ok = await confirmDialog({
       title: entries.length === 1 ? `删除“${singleLabel}”` : `删除 ${entries.length} 个分区条目`,
       message: '将从项目中永久删除以下镜像或已解包目录，此操作无法撤销。',
-      details: entries.map((p) => `${p.inOutput ? 'output/' : ''}${p.fileName || p.name}`),
+      details: entries.map((p) => partitionEntryKey(p)),
       confirmText: '永久删除',
     });
     if (!ok) return;
@@ -480,7 +518,7 @@ export function createProjectsView(ctx: ViewContext): View {
     for (const p of entries) {
       const fileName = p.fileName || p.name;
       try {
-        await app.api.deletePartition(project, fileName, { exact: true, inOutput: p.inOutput });
+        await app.api.deletePartition(project, fileName, { exact: true, inOutput: p.inOutput, stage: p.stage });
         removed += 1;
         selected.delete(partitionEntryKey(p));
       } catch (err) {
@@ -504,17 +542,29 @@ export function createProjectsView(ctx: ViewContext): View {
     const fileName = p.fileName || p.name;
     let details: PartitionDetails;
     try {
-      details = await app.api.partitionDetails(project, fileName, { exact: true, inOutput: p.inOutput });
+      details = await app.api.partitionDetails(project, fileName, { exact: true, inOutput: p.inOutput, stage: p.stage });
     } catch (err) {
       app.reportError(`读取 ${fileName} 详情失败`, err);
       return;
     }
+    const copyPathBtn = button({
+      icon: 'copy',
+      label: '复制路径',
+      size: 'sm',
+      variant: 'ghost',
+      onClick: () => void copyText(p.path).then((ok) => app.toast(ok ? '路径已复制' : '复制失败', ok ? 'success' : 'warning')),
+    });
     const summary = h(
       'div',
       { class: 'cv-kv-grid' },
       h('div', { class: 'cv-kv' }, h('span', { class: 'cv-kv-k', text: '格式' }), h('span', { class: 'cv-kv-v cv-mono', text: details.format })),
       h('div', { class: 'cv-kv' }, h('span', { class: 'cv-kv-k', text: '大小' }), h('span', { class: 'cv-kv-v tabular-nums', text: `${formatBytes(details.sizeBytes)}（${details.sizeBytes} B）` })),
-      h('div', { class: 'cv-kv is-wide' }, h('span', { class: 'cv-kv-k', text: '路径' }), h('span', { class: 'cv-kv-v cv-mono', text: p.path })),
+      h(
+        'div',
+        { class: 'cv-kv is-wide' },
+        h('span', { class: 'cv-kv-k', text: '路径' }),
+        h('div', { class: 'ck-path-row' }, h('span', { class: 'cv-kv-v cv-mono', text: p.path }), copyPathBtn),
+      ),
     );
     const sections = (details.sections ?? []).map((sec) =>
       h(

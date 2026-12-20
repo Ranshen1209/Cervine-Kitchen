@@ -37,6 +37,11 @@ open.workspace = true
 image.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+chrono.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.17", default-features = false }

@@ -52,6 +52,7 @@ import dev.cervine.kitchen.ui.components.KitchenButton
 import dev.cervine.kitchen.ui.components.KitchenEmptyState
 import dev.cervine.kitchen.ui.components.KitchenGlassCard
 import dev.cervine.kitchen.ui.components.KitchenHairline
+import dev.cervine.kitchen.ui.components.KitchenIconButton
 import dev.cervine.kitchen.ui.components.KitchenIcons
 import dev.cervine.kitchen.ui.components.KitchenPill
 import dev.cervine.kitchen.ui.components.KitchenSectionTitle
@@ -95,12 +96,80 @@ private val CONVERT_DST_FORMATS = listOf(
 private val BROTLI_QUALITIES = listOf(1, 4, 6, 9)
 private val ZSTD_LEVELS = listOf(1, 3, 5, 9, 15)
 
+private val DYNAMIC_LOGICAL_PARTS = setOf(
+    "system",
+    "system_ext",
+    "product",
+    "vendor",
+    "odm",
+    "mi_ext",
+    "vendor_dlkm",
+    "odm_dlkm",
+    "system_dlkm",
+)
+
+private val ZIP_SKIP_EXTS = listOf(".zip", ".tgz", ".tar", ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".7z", ".ozip")
+
+private fun isZipCandidateEntry(part: PartitionEntryDto): Boolean {
+    if (part.isUnpackedDir) return false
+    if (part.kind.equals("payload", ignoreCase = true) || part.format.equals("payload", ignoreCase = true)) return false
+    val lower = part.fileName.ifBlank { part.name }.lowercase()
+    if (lower == "payload.bin") return false
+    return ZIP_SKIP_EXTS.none { lower.endsWith(it) }
+}
+
+private fun computeDefaultZipSpecs(
+    candidates: List<PartitionEntryDto>,
+    structure: String,
+): Set<String> {
+    val selected = mutableListOf<PartitionEntryDto>()
+    if (structure == "layered" || candidates.any { it.resolvedStage in setOf("source", "images") }) {
+        val seenParts = hashSetOf<String>()
+        fun pick(pred: (PartitionEntryDto) -> Boolean) {
+            for (part in candidates) {
+                if (!pred(part)) continue
+                val key = part.name.lowercase()
+                if (seenParts.add(key)) {
+                    selected.add(part)
+                }
+            }
+        }
+        pick { it.resolvedStage == "output" || it.inOutput }
+        pick { it.resolvedStage == "images" }
+        pick { it.resolvedStage == "work" && !it.inOutput }
+        if (selected.isEmpty()) {
+            pick { it.resolvedStage == "source" }
+        }
+    } else if (structure == "split") {
+        selected.addAll(candidates.filter { it.inOutput })
+    } else {
+        selected.addAll(candidates.filter { !it.inOutput })
+    }
+    val hasSuper = selected.any { it.fileName.equals("super.img", ignoreCase = true) }
+    val finalList = if (hasSuper) {
+        selected.filterNot {
+            val base = it.name.lowercase().removeSuffix("_a").removeSuffix("_b")
+            base in DYNAMIC_LOGICAL_PARTS
+        }
+    } else {
+        selected
+    }
+    return finalList.mapTo(linkedSetOf()) { it.entrySpec }
+}
+
+private fun chipLabelForImage(part: PartitionEntryDto, all: List<PartitionEntryDto>, useFileName: Boolean): String {
+    val base = if (useFileName) part.fileName.ifBlank { part.name } else part.name
+    val dup = all.count { (if (useFileName) it.fileName.ifBlank { it.name } else it.name) == base } > 1
+    return if (dup) part.entrySpec else base
+}
+
 @Composable
 fun PackagingTabScreen(
     state: KitchenUiState,
     actions: KitchenActions,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onShareFile: (absPath: String) -> Unit,
+    onCopyText: (String) -> Unit,
     onOpenLogDrawer: () -> Unit,
 ) {
     val metrics = LocalKitchenMetrics.current
@@ -112,6 +181,9 @@ fun PackagingTabScreen(
     }
     val imagePartitions = remember(state.partitions) {
         state.partitions.filter { !it.isUnpackedDir }
+    }
+    val zipCandidateImages = remember(state.partitions) {
+        state.partitions.filter(::isZipCandidateEntry)
     }
 
     // Card 1: Pack Partitions state
@@ -141,6 +213,8 @@ fun PackagingTabScreen(
     var convertDeleteSource by rememberSaveable { mutableStateOf(false) }
 
     // Card 4: ROM ZIP state
+    var selectedZipImgs by remember(state.activeProject) { mutableStateOf<Set<String>>(emptySet()) }
+    var zipSelectionTouched by remember(state.activeProject) { mutableStateOf(false) }
     var zipHybridMode by rememberSaveable { mutableStateOf(false) }
     var zipDeviceCode by rememberSaveable { mutableStateOf("") }
 
@@ -149,9 +223,17 @@ fun PackagingTabScreen(
         selectedPackDirs = selectedPackDirs.filterTo(linkedSetOf()) { it in valid }
     }
     LaunchedEffect(imagePartitions) {
-        val valid = imagePartitions.mapTo(hashSetOf()) { it.fileName.ifBlank { it.name } }
+        val valid = imagePartitions.mapTo(hashSetOf()) { it.entrySpec }
         selectedSuperImgs = selectedSuperImgs.filterTo(linkedSetOf()) { it in valid }
         selectedConvertImgs = selectedConvertImgs.filterTo(linkedSetOf()) { it in valid }
+    }
+    LaunchedEffect(zipCandidateImages, state.settings.projectStructure) {
+        val valid = zipCandidateImages.mapTo(hashSetOf()) { it.entrySpec }
+        if (!zipSelectionTouched) {
+            selectedZipImgs = computeDefaultZipSpecs(zipCandidateImages, state.settings.projectStructure)
+        } else {
+            selectedZipImgs = selectedZipImgs.filterTo(linkedSetOf()) { it in valid }
+        }
     }
 
     val packCard: @Composable (Modifier) -> Unit = { mod ->
@@ -222,7 +304,7 @@ fun PackagingTabScreen(
                 }
             },
             onSelectAll = {
-                selectedSuperImgs = imagePartitions.mapTo(linkedSetOf()) { it.fileName.ifBlank { it.name } }
+                selectedSuperImgs = imagePartitions.mapTo(linkedSetOf()) { it.entrySpec }
             },
             onClearAll = { selectedSuperImgs = emptySet() },
             groupName = superGroupName,
@@ -266,7 +348,7 @@ fun PackagingTabScreen(
                 }
             },
             onSelectAll = {
-                selectedConvertImgs = imagePartitions.mapTo(linkedSetOf()) { it.fileName.ifBlank { it.name } }
+                selectedConvertImgs = imagePartitions.mapTo(linkedSetOf()) { it.entrySpec }
             },
             onClearAll = { selectedConvertImgs = emptySet() },
             dstFormat = convertDstFormat,
@@ -295,6 +377,28 @@ fun PackagingTabScreen(
 
     val romZipCard: @Composable (Modifier) -> Unit = { mod ->
         RomZipCard(
+            candidateImages = zipCandidateImages,
+            selectedImgs = selectedZipImgs,
+            onToggleImg = { spec ->
+                zipSelectionTouched = true
+                selectedZipImgs = if (spec in selectedZipImgs) {
+                    selectedZipImgs - spec
+                } else {
+                    selectedZipImgs + spec
+                }
+            },
+            onAutoPreset = {
+                zipSelectionTouched = false
+                selectedZipImgs = computeDefaultZipSpecs(zipCandidateImages, state.settings.projectStructure)
+            },
+            onSelectAll = {
+                zipSelectionTouched = true
+                selectedZipImgs = zipCandidateImages.mapTo(linkedSetOf()) { it.entrySpec }
+            },
+            onClearAll = {
+                zipSelectionTouched = true
+                selectedZipImgs = emptySet()
+            },
             hybridMode = zipHybridMode,
             onHybridModeChange = { zipHybridMode = it },
             deviceCode = zipDeviceCode,
@@ -306,6 +410,7 @@ fun PackagingTabScreen(
                     PackZipRequestDto(
                         hybridMode = zipHybridMode,
                         deviceCode = zipDeviceCode.trim().takeIf { it.isNotEmpty() },
+                        images = selectedZipImgs.toList(),
                     ),
                 )
             },
@@ -401,6 +506,7 @@ fun PackagingTabScreen(
                     outputFiles = state.outputFiles,
                     onRequestExportFile = onRequestExportFile,
                     onShareFile = onShareFile,
+                    onCopyText = onCopyText,
                 )
             }
         }
@@ -631,9 +737,9 @@ private fun SuperSynthesisCard(
         } else {
             FadingHorizontalRow(spacing = 6.dp, fadeWidth = 18.dp) {
                 imagePartitions.forEach { part ->
-                    val spec = part.fileName.ifBlank { part.name }
+                    val spec = part.entrySpec
                     SelectableChip(
-                        label = part.name,
+                        label = chipLabelForImage(part, imagePartitions, useFileName = false),
                         selected = spec in selectedImgs,
                         mono = true,
                         onClick = { onToggleImg(spec) },
@@ -770,9 +876,9 @@ private fun ConvertImagesCard(
         } else {
             FadingHorizontalRow(spacing = 6.dp, fadeWidth = 18.dp) {
                 imagePartitions.forEach { part ->
-                    val spec = part.fileName.ifBlank { part.name }
+                    val spec = part.entrySpec
                     SelectableChip(
-                        label = spec,
+                        label = chipLabelForImage(part, imagePartitions, useFileName = true),
                         selected = spec in selectedImgs,
                         mono = true,
                         onClick = { onToggleImg(spec) },
@@ -853,6 +959,12 @@ private fun ConvertImagesCard(
 
 @Composable
 private fun RomZipCard(
+    candidateImages: List<PartitionEntryDto>,
+    selectedImgs: Set<String>,
+    onToggleImg: (String) -> Unit,
+    onAutoPreset: () -> Unit,
+    onSelectAll: () -> Unit,
+    onClearAll: () -> Unit,
     hybridMode: Boolean,
     onHybridModeChange: (Boolean) -> Unit,
     deviceCode: String,
@@ -863,18 +975,88 @@ private fun RomZipCard(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalKitchenColors.current
+    val selectedBytes = remember(candidateImages, selectedImgs) {
+        candidateImages.filter { it.entrySpec in selectedImgs }.sumOf { it.sizeBytes }
+    }
     KitchenGlassCard(modifier = modifier) {
         CardHeaderRow(
             icon = KitchenIcons.Zip,
             title = "卡刷包 ZIP",
+            subtitle = "输出至 dist/，不打包 payload.bin 与已解包目录",
             tone = BadgeTone.SUCCESS,
-            badgeText = null,
+            badgeText = if (selectedImgs.isNotEmpty()) "${selectedImgs.size} 项" else null,
         )
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "待封装镜像（${formatBytes(selectedBytes)}）",
+                color = c.textMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (candidateImages.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "智能预选",
+                        color = c.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clickable(onClick = onAutoPreset),
+                    )
+                    Text(
+                        text = "全选",
+                        color = c.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clickable(onClick = onSelectAll),
+                    )
+                    if (selectedImgs.isNotEmpty()) {
+                        Text(
+                            text = "清空",
+                            color = c.textMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.clickable(onClick = onClearAll),
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        if (candidateImages.isEmpty()) {
+            KitchenInsetPanel(contentPadding = PaddingValues(11.dp)) {
+                Text(
+                    text = "无可用镜像（请先解包 payload 或打包分区）",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            FadingHorizontalRow(spacing = 6.dp, fadeWidth = 18.dp) {
+                candidateImages.forEach { part ->
+                    val spec = part.entrySpec
+                    SelectableChip(
+                        label = chipLabelForImage(part, candidateImages, useFileName = true),
+                        selected = spec in selectedImgs,
+                        mono = true,
+                        onClick = { onToggleImg(spec) },
+                    )
+                }
+            }
+        }
 
         Spacer(Modifier.height(10.dp))
         KitchenSwitchRow(
             title = "Hybrid Zstd",
-            subtitle = "分块流式",
+            subtitle = "分块流式（同时兼容卡刷与线刷脚本）",
             checked = hybridMode,
             onCheckedChange = onHybridModeChange,
             grouped = true,
@@ -894,10 +1076,10 @@ private fun RomZipCard(
         Spacer(Modifier.height(14.dp))
 
         KitchenButton(
-            text = "封装 ZIP",
+            text = if (selectedImgs.isNotEmpty()) "封装 ZIP（${selectedImgs.size} 项）" else "封装 ZIP",
             icon = KitchenIcons.Zip,
             style = ButtonStyle.PRIMARY,
-            enabled = enabled,
+            enabled = enabled && selectedImgs.isNotEmpty(),
             modifier = Modifier.fillMaxWidth(),
             onClick = onPackZip,
         )
@@ -909,6 +1091,7 @@ private fun ExportCenterCard(
     outputFiles: List<OutputFileEntryDto>,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onShareFile: (absPath: String) -> Unit,
+    onCopyText: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
     KitchenGlassCard {
@@ -916,7 +1099,7 @@ private fun ExportCenterCard(
             KitchenEmptyState(
                 icon = KitchenIcons.Export,
                 title = "暂无成品",
-                subtitle = "",
+                subtitle = "生成的刷机包（dist/）和重打包镜像（output/）会显示在这里",
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -924,6 +1107,7 @@ private fun ExportCenterCard(
                     if (idx > 0) {
                         KitchenHairline()
                     }
+                    val isDist = file.category == "dist" || file.relPath.startsWith("dist/")
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -934,21 +1118,30 @@ private fun ExportCenterCard(
                                 modifier = Modifier
                                     .weight(1f)
                                     .padding(end = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    KitchenPill(
+                                        text = if (isDist) "刷机包 dist/" else "产物 output/",
+                                        tone = if (isDist) BadgeTone.SUCCESS else BadgeTone.INFO,
+                                    )
+                                    Text(
+                                        text = file.name,
+                                        color = c.text,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 Text(
-                                    text = file.name,
-                                    color = c.text,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = file.relPath,
+                                    text = file.absPath,
                                     color = c.textMuted,
-                                    fontSize = 11.5.sp,
+                                    fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -963,13 +1156,14 @@ private fun ExportCenterCard(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             KitchenButton(
                                 text = "导出",
                                 icon = KitchenIcons.Export,
                                 style = ButtonStyle.PRIMARY,
                                 compact = true,
-                                modifier = Modifier.weight(1.2f),
+                                modifier = Modifier.weight(1.1f),
                                 onClick = { onRequestExportFile(file.absPath, file.name) },
                             )
                             KitchenButton(
@@ -979,6 +1173,12 @@ private fun ExportCenterCard(
                                 compact = true,
                                 modifier = Modifier.weight(0.8f),
                                 onClick = { onShareFile(file.absPath) },
+                            )
+                            KitchenIconButton(
+                                icon = KitchenIcons.Copy,
+                                contentDescription = "复制产物绝对路径",
+                                sizeDp = 36,
+                                onClick = { onCopyText(file.absPath) },
                             )
                         }
                     }

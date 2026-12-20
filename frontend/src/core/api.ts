@@ -1,5 +1,6 @@
 import type {
   ApksResponse,
+  ApplyUpdateResponse,
   ByteCalcRequest,
   ByteCalcResponse,
   ConvertRequest,
@@ -35,6 +36,7 @@ import type {
   ToolchainsResponse,
   TrimRawRequest,
   UnpackRequest,
+  UpdateState,
   WindowAction,
   WorkspaceSummary,
 } from './types';
@@ -60,6 +62,7 @@ function partitionQuery(opts?: PartitionEntryQuery): string {
   const params = new URLSearchParams();
   if (opts.exact !== undefined) params.set('exact', String(opts.exact));
   if (opts.inOutput !== undefined) params.set('inOutput', String(opts.inOutput));
+  if (opts.stage) params.set('stage', opts.stage);
   const qs = params.toString();
   return qs ? `?${qs}` : '';
 }
@@ -128,6 +131,23 @@ export class Api {
   }
   openPath(path: string): Promise<OkResponse> {
     return this.request('POST', '/api/shell/open-path', { path });
+  }
+
+  /* 1b. In-app updater */
+  updateStatus(): Promise<UpdateState> {
+    return this.request('GET', '/api/update/status');
+  }
+  updateCheck(): Promise<UpdateState> {
+    return this.request('POST', '/api/update/check', {});
+  }
+  updateDownload(): Promise<UpdateState> {
+    return this.request('POST', '/api/update/download', {});
+  }
+  updateCancel(): Promise<UpdateState> {
+    return this.request('POST', '/api/update/cancel', {});
+  }
+  updateApply(): Promise<ApplyUpdateResponse> {
+    return this.request('POST', '/api/update/apply', {});
   }
 
   /* 2. Settings & toolchain */

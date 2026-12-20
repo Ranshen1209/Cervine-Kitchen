@@ -1,3 +1,4 @@
+import { formatBytes } from '../core/format';
 import type { ProjectStructure, Settings, ToolchainEntry } from '../core/types';
 import { badge, button, cardHead, emptyState, field, kvCell, pathControl, rangeControl, segmented, switchRow, withBusy } from '../ui/controls';
 import { h, setChildren, uniqueId } from '../ui/dom';
@@ -44,6 +45,7 @@ function sameSettings(a: Partial<Settings>, b: Partial<Settings>): boolean {
     a.workRoot === b.workRoot &&
     a.projectStructure === b.projectStructure &&
     a.autoUnpack === b.autoUnpack &&
+    a.keepImportedArchive === b.keepImportedArchive &&
     a.selinuxPatch === b.selinuxPatch &&
     a.threads === b.threads &&
     a.externalToolsDir === b.externalToolsDir
@@ -67,10 +69,11 @@ export function createSettingsView(ctx: ViewContext): View {
   const structure = segmented<ProjectStructure>({
     label: '项目结构',
     full: true,
-    value: 'single',
+    value: 'layered',
     options: [
-      { value: 'single', label: '单目录（工作与输出同级）' },
-      { value: 'split', label: '分离（独立输出目录）' },
+      { value: 'layered', label: '分层目录（推荐）' },
+      { value: 'split', label: '分离目录' },
+      { value: 'single', label: '单目录（旧版）' },
     ],
     onChange: (v) => patch({ projectStructure: v }),
   });
@@ -79,6 +82,12 @@ export function createSettingsView(ctx: ViewContext): View {
     description: '导入固件或 payload 后自动解包分区',
     checked: false,
     onChange: (v) => patch({ autoUnpack: v }),
+  });
+  const keepArchive = switchRow({
+    label: '导入时保留原固件包',
+    description: '将原始 ZIP / TGZ 副本保留到 source/ 目录（默认流式解压不复制，节省空间）',
+    checked: false,
+    onChange: (v) => patch({ keepImportedArchive: v }),
   });
   const selinux = switchRow({
     label: '自动修补 SELinux 上下文',
@@ -112,8 +121,8 @@ export function createSettingsView(ctx: ViewContext): View {
     { class: 'cv-card cv-card-pad ck-settings-card', attrs: { 'aria-label': '工作区设置' } },
     cardHead({ icon: 'settings', title: '工作区设置', sub: '修改后点击保存生效', trailing: [dirtyBadge, resetBtn, saveBtn] }),
     field('工作根目录', workRoot.root),
-    field('项目结构', structure.root),
-    h('div', { class: 'ck-switch-grid' }, autoUnpack.root, selinux.root),
+    field('项目结构', structure.root, { hint: '分层模式自动隔离 source / images / unpacked / output / dist 五级目录，避免打包混入源包' }),
+    h('div', { class: 'ck-switch-grid' }, autoUnpack.root, keepArchive.root, selinux.root),
     field('并发线程数', threads.root, { hint: '0 表示按处理器核心数自动调度' }),
     field('外部工具目录', toolsDir.root, { hint: '内置纯 Rust 引擎无法覆盖的格式将调用此目录中的工具' }),
   );
@@ -130,10 +139,13 @@ export function createSettingsView(ctx: ViewContext): View {
   );
   let extOpen = localStorage.getItem(EXT_OPEN_KEY) !== '0';
 
+  /* App update */
+  const updateCard = h('section', { class: 'cv-card cv-card-pad ck-update-card', attrs: { 'aria-label': '应用更新' } });
+
   /* About */
   const about = h('section', { class: 'cv-card-quiet cv-card-pad ck-about-card', attrs: { 'aria-label': '关于' } });
 
-  const root = h('div', { class: 'ck-settings-grid' }, h('div', { class: 'ck-settings-col' }, settingsCard, about), toolCard);
+  const root = h('div', { class: 'ck-settings-grid' }, h('div', { class: 'ck-settings-col' }, settingsCard, updateCard, about), toolCard);
 
   function patch(p: Partial<Settings>): void {
     draft = { ...draft, ...p };
@@ -163,6 +175,7 @@ export function createSettingsView(ctx: ViewContext): View {
     workRoot.set(s.workRoot);
     structure.set(s.projectStructure);
     autoUnpack.set(s.autoUnpack);
+    keepArchive.set(!!s.keepImportedArchive);
     selinux.set(s.selinuxPatch);
     threads.set(Math.min(maxThreads, Math.max(0, s.threads)));
     toolsDir.set(s.externalToolsDir);
@@ -176,6 +189,7 @@ export function createSettingsView(ctx: ViewContext): View {
       workRoot: draft.workRoot?.trim() ?? base.workRoot,
       projectStructure: draft.projectStructure ?? base.projectStructure,
       autoUnpack: draft.autoUnpack ?? base.autoUnpack,
+      keepImportedArchive: draft.keepImportedArchive ?? base.keepImportedArchive,
       selinuxPatch: draft.selinuxPatch ?? base.selinuxPatch,
       threads: draft.threads ?? base.threads,
       externalToolsDir: draft.externalToolsDir?.trim() ?? base.externalToolsDir,
@@ -299,6 +313,126 @@ export function createSettingsView(ctx: ViewContext): View {
     setChildren(toolBody, engines, external.length ? details : null);
   }
 
+  function renderUpdate(): void {
+    const { update, health, backend } = store.get();
+    const curVer = update?.currentVersion ?? health?.version ?? '--';
+    const status = update?.status ?? 'idle';
+    const online = backend === 'online';
+
+    const statusBadge = (() => {
+      switch (status) {
+        case 'checking':
+          return badge('检查中', 'info');
+        case 'up_to_date':
+          return badge('已是最新', 'success');
+        case 'available':
+          return badge(`新版本 v${update?.latestVersion ?? ''}`, 'accent');
+        case 'downloading':
+          return badge('下载中', 'info');
+        case 'verifying':
+          return badge('校验 SHA-256', 'info');
+        case 'ready':
+          return badge('校验通过，待安装', 'success');
+        case 'error':
+          return badge('检查或下载失败', 'danger');
+        case 'unsupported':
+          return badge('当前平台暂不支持', 'neutral');
+        default:
+          return badge(`v${curVer}`, 'neutral', { mono: true });
+      }
+    })();
+
+    const checkBtn = button({
+      icon: 'refresh',
+      label: status === 'checking' ? '检查中' : '检查更新',
+      size: 'sm',
+      disabled: !online || status === 'checking' || status === 'downloading' || status === 'verifying',
+      onClick: () => void withBusy(checkBtn, async () => { await app.checkUpdates(false); }),
+    });
+
+    const bodyNodes: (HTMLElement | null)[] = [
+      h(
+        'div',
+        { class: 'cv-kv-grid' },
+        kvCell('当前版本', `v${curVer}`, { mono: true }),
+        kvCell('最新版本', update?.latestVersion ? `v${update.latestVersion}` : '尚未检测', { mono: !!update?.latestVersion, muted: !update?.latestVersion }),
+        update?.sizeBytes ? kvCell('安装包大小', formatBytes(update.sizeBytes), { mono: true }) : null,
+        update?.sha256 ? kvCell('SHA-256', `${update.sha256.slice(0, 16)}...`, { mono: true }) : null,
+      ),
+    ];
+
+    if (update?.releaseNotes) {
+      bodyNodes.push(
+        h(
+          'div',
+          { class: 'cv-field-hint' },
+          h('strong', { text: '更新说明：' }),
+          update.releaseNotes,
+        ),
+      );
+    }
+
+    if (status === 'downloading' || status === 'verifying') {
+      const pct = Math.max(0, Math.min(100, Math.round(update?.progressPercent ?? 0)));
+      const meter = h('div', { class: 'ck-breakdown-bar' }, h('span', { class: 'ck-breakdown-seg seg-0', style: { width: `${pct}%`, flex: 'none' } }));
+      const detail = status === 'verifying'
+        ? '下载完成，正在核验 SHA-256 完整性'
+        : `${formatBytes(update?.downloadedBytes ?? 0)} / ${formatBytes(update?.totalBytes ?? 0)} (${pct}%)`;
+      bodyNodes.push(meter, h('div', { class: 'cv-field-hint tabular-nums', text: detail }));
+    }
+
+    if (status === 'error' && update?.error) {
+      bodyNodes.push(h('div', { class: 'cv-field-hint', text: update.error }));
+    }
+
+    const actions: (HTMLElement | null)[] = [];
+    if (status === 'available' || status === 'error') {
+      actions.push(
+        button({
+          icon: 'import',
+          label: '下载并校验更新',
+          variant: 'primary',
+          size: 'sm',
+          disabled: !online || !update?.downloadUrl,
+          onClick: () => void app.downloadUpdate(),
+        }),
+      );
+    } else if (status === 'downloading') {
+      actions.push(
+        button({
+          icon: 'x',
+          label: '取消下载',
+          variant: 'danger',
+          size: 'sm',
+          onClick: () => void app.cancelUpdateDownload(),
+        }),
+      );
+    } else if (status === 'ready') {
+      actions.push(
+        button({
+          icon: 'check',
+          label: update?.canSelfRestart ? '立即安装并重启' : '打开已校验安装包',
+          variant: 'primary',
+          size: 'sm',
+          onClick: () => void app.applyUpdate(),
+        }),
+      );
+    }
+
+    setChildren(
+      updateCard,
+      cardHead({
+        icon: 'refresh',
+        title: '应用更新',
+        sub: '自动从 cervine.cc 获取发行清单并强制校验 SHA-256',
+        level: 'h3',
+        trailing: [statusBadge, checkBtn],
+      }),
+      ...bodyNodes,
+      actions.length > 0 ? h('div', { class: 'ck-card-foot' }, h('span', { class: 'ck-spacer' }), ...actions) : null,
+    );
+  }
+
   function renderAbout(): void {
     const { health, backend, socket } = store.get();
     setChildren(
@@ -318,12 +452,18 @@ export function createSettingsView(ctx: ViewContext): View {
 
   store.select((s) => s.settings, load, true);
   store.select((s) => s.toolchains, renderTools, true);
-  store.select((s) => s.health, renderAbout);
+  store.select((s) => s.health, () => {
+    renderAbout();
+    renderUpdate();
+  });
+  store.select((s) => s.update, renderUpdate);
   store.select((s) => s.backend, () => {
     renderAbout();
+    renderUpdate();
     renderTools(store.get().toolchains);
   });
   store.select((s) => s.socket, renderAbout);
+  renderUpdate();
   renderAbout();
 
   return { root };

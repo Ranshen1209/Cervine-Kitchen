@@ -263,7 +263,8 @@ async fn health_settings_toolchains_and_window_controls() {
     let s1 = server.get("/api/settings").await;
     assert_eq!(s1.status, 200);
     let s1_json = s1.json();
-    assert_eq!(s1_json["projectStructure"], "single");
+    assert_eq!(s1_json["projectStructure"], "layered");
+    assert_eq!(s1_json["keepImportedArchive"], false);
     assert_eq!(s1_json["autoUnpack"], false);
     assert_eq!(s1_json["selinuxPatch"], true);
 
@@ -1029,4 +1030,142 @@ async fn websocket_lag_emits_resync_event() {
         saw_resync,
         "expected WebSocket resync event after lag burst"
     );
+}
+
+#[tokio::test]
+async fn updater_check_download_verify_and_reject_corrupt_sha256() {
+    use axum::routing::get;
+    use axum::Router;
+    use ck_desktop::UpdateManager;
+    use sha2::{Digest, Sha256};
+
+    let payload = b"synthetic-cervine-kitchen-release-payload".to_vec();
+    let payload_sha = hex::encode(Sha256::digest(&payload));
+    let payload_len = payload.len() as u64;
+
+    let good_index = json!({
+        "schema": "cervine.tools-index/1",
+        "digest_sha256": "551d90093dc3f0b28f82f0a53b4127003f1fb64e5901c602d99d3bb973ef6e31",
+        "tools": {
+            "cervine-kitchen-windows": {
+                "tool_id": "cervine-kitchen-windows",
+                "version": "9.9.9",
+                "version_code": 90909,
+                "file_name": "cervine-kitchen-test.zip",
+                "file_bytes": payload_len,
+                "file_sha256": payload_sha,
+                "download_path": "/tools/cervine-kitchen-windows",
+                "release_notes": "修复分层目录与卡刷包封装逻辑",
+                "published_at_utc": "2026-12-20T09:30:00Z"
+            },
+            "cervine-kitchen-bad": {
+                "tool_id": "cervine-kitchen-bad",
+                "version": "9.9.9",
+                "file_name": "bad.zip",
+                "file_bytes": payload_len,
+                "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "download_path": "/tools/cervine-kitchen-bad"
+            }
+        }
+    });
+
+    let index_clone = good_index.clone();
+    let body_good = payload.clone();
+    let body_bad = payload.clone();
+    let mock_router = Router::new()
+        .route(
+            "/tools-index-v1.json",
+            get(move || {
+                let v = index_clone.clone();
+                async move { axum::Json(v) }
+            }),
+        )
+        .route(
+            "/tools/cervine-kitchen-windows",
+            get(move || {
+                let b = body_good.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/tools/cervine-kitchen-bad",
+            get(move || {
+                let b = body_bad.clone();
+                async move { b }
+            }),
+        );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let (_mock_tx, mock_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router)
+            .with_graceful_shutdown(async {
+                let _ = mock_rx.await;
+            })
+            .await;
+    });
+
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let index_url = format!("http://{mock_addr}/tools-index-v1.json");
+    let updater = Arc::new(UpdateManager::with_config(
+        index_url.clone(),
+        Some("cervine-kitchen-windows".to_string()),
+        "0.3.1".to_string(),
+        dir.path().join("updates"),
+    ));
+    let state = AppState::with_updater(Arc::clone(&engine), false, None, None, updater);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    let st0 = server.get("/api/update/status").await;
+    assert_eq!(st0.status, 200);
+    assert_eq!(st0.json()["status"], "idle");
+
+    let checked = server.post("/api/update/check", json!({})).await;
+    assert_eq!(checked.status, 200);
+    let checked_json = checked.json();
+    assert_eq!(checked_json["status"], "available");
+    assert_eq!(checked_json["latestVersion"], "9.9.9");
+    assert_eq!(checked_json["releaseNotes"], "修复分层目录与卡刷包封装逻辑");
+
+    let dl = server.post("/api/update/download", json!({})).await;
+    assert_eq!(dl.status, 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = server.get("/api/update/status").await.json();
+        if st["status"] == "ready" {
+            let p = PathBuf::from(st["downloadedPath"].as_str().unwrap());
+            assert_eq!(fs::read(&p).unwrap(), payload);
+            break;
+        }
+        assert_ne!(st["status"], "error", "unexpected download error: {st}");
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for update download: {st}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Corrupt SHA-256 must fail verification and never produce a ready file
+    let bad_updater = Arc::new(UpdateManager::with_config(
+        index_url,
+        Some("cervine-kitchen-bad".to_string()),
+        "0.3.1".to_string(),
+        dir.path().join("updates-bad"),
+    ));
+    let bad_state = AppState::with_updater(engine, false, None, None, bad_updater);
+    let bad_server = TestServer::start(bad_state, ServerOptions::default()).await;
+    assert_eq!(bad_server.post("/api/update/check", json!({})).await.status, 200);
+    assert_eq!(bad_server.post("/api/update/download", json!({})).await.status, 200);
+    let bad_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = bad_server.get("/api/update/status").await.json();
+        if st["status"] == "error" {
+            assert!(st["error"].as_str().unwrap().contains("SHA-256"));
+            assert!(!dir.path().join("updates-bad/bad.zip").exists());
+            break;
+        }
+        assert_ne!(st["status"], "ready");
+        assert!(tokio::time::Instant::now() < bad_deadline, "timed out waiting for bad SHA error: {st}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }

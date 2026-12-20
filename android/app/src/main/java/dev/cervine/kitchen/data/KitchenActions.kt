@@ -66,4 +66,10 @@ interface KitchenActions {
     suspend fun patchVbmetaUriToOutput(uri: Uri, flags: Int, outputFileName: String): Result<Pair<VbmetaInfoDto, String>>
     suspend fun avcToRules(logText: String): Result<SelinuxAuditResultDto>
     suspend fun teToCil(teText: String): Result<Te2CilResultDto>
+
+    // In-App Auto-Update
+    fun checkAppUpdate(manual: Boolean = false)
+    fun downloadAppUpdate()
+    fun cancelAppUpdateDownload()
+    fun dismissAppUpdatePrompt(skipVersion: Boolean = false)
 }

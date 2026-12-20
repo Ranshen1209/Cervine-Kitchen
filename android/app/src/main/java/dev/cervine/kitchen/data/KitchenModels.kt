@@ -9,8 +9,9 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class KitchenEngineSettings(
     val workRoot: String = "",
-    val projectStructure: String = "single",
+    val projectStructure: String = "layered",
     val autoUnpack: Boolean = false,
+    val keepImportedArchive: Boolean = false,
     val selinuxPatch: Boolean = true,
     val threads: Int = 2,
     val externalToolsDir: String = "",
@@ -21,6 +22,7 @@ data class KitchenEngineSettings(
 data class KitchenSettingsPatch(
     val projectStructure: String? = null,
     val autoUnpack: Boolean? = null,
+    val keepImportedArchive: Boolean? = null,
     val selinuxPatch: Boolean? = null,
     val threads: Int? = null,
 )
@@ -40,7 +42,11 @@ data class WorkspaceStorageStats(
 data class ProjectSummaryDto(
     val name: String,
     val path: String = "",
+    val sourcePath: String = "",
+    val imagesPath: String = "",
+    val unpackedPath: String = "",
     val outputPath: String = "",
+    val distPath: String = "",
     val partitionCount: Int = 0,
     val unpackedCount: Int = 0,
     val totalBytes: Long = 0L,
@@ -93,11 +99,52 @@ data class PartitionEntryDto(
     val hasFileContexts: Boolean = false,
     val fsTypeHint: String? = null,
     val inOutput: Boolean = false,
+    val stage: String = "",
 ) {
     val isUnpackedDir: Boolean
         get() = kind.equals("directory", ignoreCase = true) ||
             kind.equals("dir", ignoreCase = true) ||
             kind.equals("unpacked", ignoreCase = true)
+
+    val isContainer: Boolean
+        get() = kind.equals("payload", ignoreCase = true) ||
+            kind.equals("super", ignoreCase = true) ||
+            format.equals("payload", ignoreCase = true) ||
+            format.equals("super", ignoreCase = true) ||
+            fileName.equals("UPDATE.APP", ignoreCase = true)
+
+    val resolvedStage: String
+        get() = stage.ifBlank {
+            when {
+                inOutput -> "output"
+                isUnpackedDir -> "work"
+                else -> "work"
+            }
+        }
+
+    val entrySpec: String
+        get() {
+            val leaf = fileName.ifBlank { name }
+            return when (resolvedStage) {
+                "source" -> "source/$leaf"
+                "images" -> "images/$leaf"
+                "unpacked" -> "unpacked/$leaf"
+                "output" -> "out/$leaf"
+                else -> "${if (inOutput) "out" else "work"}/$leaf"
+            }
+        }
+
+    val stageLabel: String
+        get() = when (resolvedStage) {
+            "source" -> "source/"
+            "images" -> "images/"
+            "unpacked" -> "unpacked/"
+            "output" -> "output/"
+            else -> if (inOutput) "output/" else "工作区"
+        }
+
+    val browseRelPath: String
+        get() = if (resolvedStage == "unpacked") "unpacked/$name" else name
 }
 
 @Immutable
@@ -105,7 +152,11 @@ data class PartitionEntryDto(
 data class ProjectDetailSummaryDto(
     val project: String,
     val workPath: String = "",
+    val sourcePath: String = "",
+    val imagesPath: String = "",
+    val unpackedPath: String = "",
     val outputPath: String = "",
+    val distPath: String = "",
     val totalBytes: Long = 0L,
     val fileCount: Int = 0,
     val dirCount: Int = 0,
@@ -166,6 +217,7 @@ data class OutputFileEntryDto(
     val relPath: String,
     val sizeBytes: Long = 0L,
     val modifiedEpochSec: Long = 0L,
+    val category: String = "output",
 )
 
 @Immutable
@@ -305,6 +357,7 @@ data class ImportRequestDto(
     val sourcePath: String,
     val sourceName: String? = null,
     val autoUnpack: Boolean? = null,
+    val keepSourceArchive: Boolean? = null,
 )
 
 @Serializable
@@ -365,6 +418,7 @@ data class PackZipRequestDto(
     val hybridMode: Boolean = false,
     val deviceCode: String? = null,
     val zstdThresholdMb: Long? = null,
+    val images: List<String> = emptyList(),
 )
 
 @Serializable
@@ -423,4 +477,5 @@ data class KitchenUiState(
     val activeTask: ActiveTaskState = ActiveTaskState(),
     val logs: List<KitchenLogEntry> = emptyList(),
     val refreshing: Boolean = false,
+    val appUpdate: AppUpdateState = AppUpdateState(),
 )

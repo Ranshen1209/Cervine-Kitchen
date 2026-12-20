@@ -3,11 +3,13 @@ use crate::models::{
     PatchMetadataRequest, UnpackRequest,
 };
 use crate::project::{
-    derive_partition_name, is_non_partition_metadata_file, load_parts_info, project_config_dir,
-    project_output_dir, project_work_dir, save_parts_info, validate_partition_name, PartRecord,
-    APK_BACKUP_DIR, CONFIG_DIR_NAME, OUTPUT_DIR_NAME,
+    derive_partition_name, is_non_partition_metadata_file, is_reserved_project_dir_name,
+    load_parts_info, parse_stage_spec, project_config_dir, project_dist_dir, project_images_dir,
+    project_output_dir, project_source_dir, project_unpacked_dir, project_work_dir,
+    save_parts_info, PartRecord, STAGE_IMAGES, STAGE_OUTPUT, STAGE_SOURCE,
+    STAGE_UNPACKED, STAGE_WORK,
 };
-use crate::settings::KitchenSettings;
+use crate::settings::{KitchenSettings, ProjectStructure};
 use ck_common::io_util::{persist_temp_file, temp_file_for};
 use ck_common::{
     align_up, calc_dir_size, compress_file, decompress_file, detect_file_format,
@@ -186,11 +188,219 @@ fn move_entry_into(src: &Path, dst: &Path, overwrite: bool) -> CkResult<bool> {
 }
 
 fn is_reserved_workspace_dir(name: &str) -> bool {
-    matches!(
-        name,
-        CONFIG_DIR_NAME | OUTPUT_DIR_NAME | APK_BACKUP_DIR | "META-INF" | "fastboot_scripts"
-    ) || name.starts_with('.')
-        || is_host_junk_name(name)
+    is_reserved_project_dir_name(name) || name.starts_with('.') || is_host_junk_name(name)
+}
+
+struct ProjectDirs {
+    work: PathBuf,
+    source: PathBuf,
+    images: PathBuf,
+    unpacked: PathBuf,
+    output: PathBuf,
+    dist: PathBuf,
+    config: PathBuf,
+    layered: bool,
+}
+
+impl ProjectDirs {
+    fn resolve(settings: &KitchenSettings, project: &str) -> CkResult<Self> {
+        Ok(Self {
+            work: project_work_dir(settings, project)?,
+            source: project_source_dir(settings, project)?,
+            images: project_images_dir(settings, project)?,
+            unpacked: project_unpacked_dir(settings, project)?,
+            output: project_output_dir(settings, project)?,
+            dist: project_dist_dir(settings, project)?,
+            config: project_config_dir(settings, project)?,
+            layered: settings.project_structure == ProjectStructure::Layered,
+        })
+    }
+
+    fn ensure_base(&self) -> CkResult<()> {
+        fs::create_dir_all(&self.work)?;
+        fs::create_dir_all(&self.config)?;
+        if self.layered {
+            fs::create_dir_all(&self.source)?;
+            fs::create_dir_all(&self.images)?;
+            fs::create_dir_all(&self.unpacked)?;
+            fs::create_dir_all(&self.output)?;
+            fs::create_dir_all(&self.dist)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_unpacked_dir(&self, spec: &str) -> CkResult<(String, PathBuf)> {
+        let (stage, valid) = parse_stage_spec(spec)?;
+        let candidates: Vec<PathBuf> = match stage {
+            Some(STAGE_UNPACKED) => vec![self.unpacked.join(&valid)],
+            Some(STAGE_WORK) => vec![self.work.join(&valid)],
+            _ if self.unpacked != self.work => {
+                vec![self.unpacked.join(&valid), self.work.join(&valid)]
+            }
+            _ => vec![self.work.join(&valid)],
+        };
+        for cand in &candidates {
+            if cand.is_dir() {
+                return Ok((valid, cand.clone()));
+            }
+        }
+        Err(CkError::NotFound(format!(
+            "unpacked partition directory not found: {}",
+            candidates[0].display()
+        )))
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = remove_dir_all_safe(&self.0);
+        }
+    }
+}
+
+fn is_archive_input(lower_name: &str, fmt: ImageFormat) -> bool {
+    lower_name.ends_with(".tar.gz")
+        || lower_name.ends_with(".tgz")
+        || lower_name.ends_with(".tar.zst")
+        || lower_name.ends_with(".tar.xz")
+        || lower_name.ends_with(".txz")
+        || lower_name.ends_with(".tar.bz2")
+        || lower_name.ends_with(".tbz2")
+        || lower_name.ends_with(".tar")
+        || lower_name.ends_with(".zip")
+        || lower_name.ends_with(".gz")
+        || lower_name.ends_with(".kdz")
+        || lower_name.ends_with(".dz")
+        || lower_name.ends_with(".pac")
+        || lower_name.ends_with(".nb0")
+        || lower_name == "update.app"
+        || lower_name.ends_with(".app")
+        || matches!(
+            fmt,
+            ImageFormat::Tar
+                | ImageFormat::Zip
+                | ImageFormat::Gzip
+                | ImageFormat::Kdz
+                | ImageFormat::Dz
+                | ImageFormat::Pac
+                | ImageFormat::UpdateApp
+                | ImageFormat::Allwinner
+                | ImageFormat::Amlogic
+        )
+}
+
+fn should_route_extracted_file_to_images(path: &Path, file_name: &str) -> bool {
+    if is_non_partition_metadata_file(file_name) {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "payload.bin" || lower == "update.app" || is_archive_like_name(&lower) {
+        return false;
+    }
+    let fmt = detect_file_format(path).unwrap_or(ImageFormat::Unknown);
+    if matches!(
+        fmt,
+        ImageFormat::Payload
+            | ImageFormat::Zip
+            | ImageFormat::Tar
+            | ImageFormat::Gzip
+            | ImageFormat::Bzip2
+            | ImageFormat::Kdz
+            | ImageFormat::Dz
+            | ImageFormat::Pac
+            | ImageFormat::UpdateApp
+            | ImageFormat::Allwinner
+            | ImageFormat::Amlogic
+    ) {
+        return false;
+    }
+    lower.ends_with(".img")
+        || lower.ends_with(".new.dat")
+        || lower.ends_with(".new.dat.br")
+        || lower.ends_with(".new.dat.xz")
+        || lower.ends_with(".new.dat.zst")
+        || lower.ends_with(".img.zst")
+        || lower.ends_with(".img.xz")
+        || lower.ends_with(".img.gz")
+        || lower.ends_with(".img.lz4")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".elf")
+        || lower.ends_with(".mbn")
+        || matches!(
+            fmt,
+            ImageFormat::Super
+                | ImageFormat::Sparse
+                | ImageFormat::Erofs
+                | ImageFormat::Ext4
+                | ImageFormat::F2fs
+                | ImageFormat::Boot
+                | ImageFormat::VendorBoot
+                | ImageFormat::Dtbo
+                | ImageFormat::Vbmeta
+                | ImageFormat::Logo
+                | ImageFormat::GuokeLogo
+                | ImageFormat::Splash
+                | ImageFormat::Gpt
+        )
+}
+
+fn is_sdat_companion_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".transfer.list") || lower.ends_with(".patch.dat")
+}
+
+fn route_staged_import(
+    stage_dir: &Path,
+    source_dir: &Path,
+    images_dir: &Path,
+    sink: &dyn ProgressSink,
+) -> CkResult<Vec<PathBuf>> {
+    fs::create_dir_all(source_dir)?;
+    fs::create_dir_all(images_dir)?;
+    let mut routed = Vec::new();
+    let mut source_count = 0usize;
+    let mut image_count = 0usize;
+
+    for entry in fs::read_dir(stage_dir)?.filter_map(Result::ok) {
+        sink.check_canceled()?;
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') || is_host_junk_name(&fname) {
+            continue;
+        }
+        let src_path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let dst = source_dir.join(&fname);
+            move_entry_into(&src_path, &dst, true)?;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let to_images =
+            should_route_extracted_file_to_images(&src_path, &fname) || is_sdat_companion_file(&fname);
+        let dst = if to_images {
+            image_count += 1;
+            images_dir.join(&fname)
+        } else {
+            source_count += 1;
+            source_dir.join(&fname)
+        };
+        move_entry_into(&src_path, &dst, true)?;
+        routed.push(dst);
+    }
+
+    if source_count > 0 || image_count > 0 {
+        sink.info(&format!(
+            "Organized imported files into layered workspace: {source_count} in source/, {image_count} in images/"
+        ));
+    }
+    Ok(routed)
 }
 
 fn maybe_flatten_extracted_wrapper(
@@ -571,35 +781,112 @@ pub fn import_source(
     sink: &dyn ProgressSink,
 ) -> CkResult<Vec<PathBuf>> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let config_dir = project_config_dir(settings, project)?;
-    fs::create_dir_all(&work_dir)?;
-    fs::create_dir_all(&config_dir)?;
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    dirs.ensure_base()?;
 
     let src = PathBuf::from(req.source_path.trim());
-    let imported = import_source_inner(&src, req.source_name.as_deref(), &work_dir, 0, sink)?;
+    if !src.is_file() {
+        return Err(CkError::NotFound(format!(
+            "source file not found: {}",
+            src.display()
+        )));
+    }
+
+    let hint_file_name = req
+        .source_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Path::new(s).file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty() && s != "." && s != "..");
+    let file_name = match hint_file_name {
+        Some(h) => h,
+        None => src
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .ok_or_else(|| CkError::InvalidPath(src.clone()))?,
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let fmt = detect_format_with_name(&src, Some(&file_name))?;
+    let keep_archive = req
+        .keep_source_archive
+        .unwrap_or(settings.keep_imported_archive);
+    let is_archive = is_archive_input(&lower, fmt);
+
+    let mut archived_copy: Option<PathBuf> = None;
+    if is_archive && keep_archive {
+        let archive_dir = if dirs.layered {
+            dirs.source.clone()
+        } else {
+            dirs.work.join(crate::project::SOURCE_DIR_NAME)
+        };
+        fs::create_dir_all(&archive_dir)?;
+        let dst = sanitize_rel_path(&archive_dir, &file_name)?;
+        if !same_file_identity(&src, &dst) {
+            sink.info(&format!(
+                "Keeping copy of original firmware archive in source/{file_name}"
+            ));
+            copy_atomic(&src, &dst, sink)?;
+        }
+        archived_copy = Some(dst);
+    }
+
+    let imported = if dirs.layered {
+        if is_archive {
+            let stage_path = dirs
+                .work
+                .join(format!(".import-stage-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&stage_path)?;
+            let _guard = TempDirGuard(stage_path.clone());
+            let _ = import_source_inner(&src, Some(&file_name), &stage_path, 0, sink)?;
+            route_staged_import(&stage_path, &dirs.source, &dirs.images, sink)?
+        } else {
+            fs::create_dir_all(&dirs.source)?;
+            let dst = sanitize_rel_path(&dirs.source, &file_name)?;
+            sink.info(&format!(
+                "Copying {file_name} into source/ (detected format: {})",
+                fmt.as_str()
+            ));
+            if !same_file_identity(&src, &dst) {
+                copy_atomic(&src, &dst, sink)?;
+            }
+            vec![dst]
+        }
+    } else {
+        import_source_inner(&src, req.source_name.as_deref(), &dirs.work, 0, sink)?
+    };
 
     let should_auto_unpack = req.auto_unpack.unwrap_or(settings.auto_unpack);
     if should_auto_unpack {
         sink.info("Auto-unpack enabled; unpacking imported artifacts...");
-        let unpack_names: Vec<String> = imported
+        let unpack_specs: Vec<String> = imported
             .iter()
             .filter_map(|p| {
-                if p.parent() == Some(work_dir.as_path()) {
-                    let name = p.file_name()?.to_string_lossy().to_string();
-                    if is_non_partition_metadata_file(&name) {
-                        None
-                    } else {
-                        Some(name)
+                let name = p.file_name()?.to_string_lossy().to_string();
+                if is_non_partition_metadata_file(&name) {
+                    return None;
+                }
+                if let Some(ref copy) = archived_copy {
+                    if same_file_identity(p, copy) {
+                        return None;
                     }
+                }
+                let parent = p.parent()?;
+                if dirs.layered && parent == dirs.source.as_path() {
+                    Some(format!("{STAGE_SOURCE}/{name}"))
+                } else if dirs.layered && parent == dirs.images.as_path() {
+                    Some(format!("{STAGE_IMAGES}/{name}"))
+                } else if parent == dirs.work.as_path() {
+                    Some(name)
                 } else {
                     None
                 }
             })
             .collect();
-        if !unpack_names.is_empty() {
+        if !unpack_specs.is_empty() {
             let unpack_req = UnpackRequest {
-                partitions: unpack_names,
+                partitions: unpack_specs,
                 source_kind: Some("auto".to_string()),
                 delete_source: false,
             };
@@ -642,27 +929,41 @@ fn find_file_with_format(
     None
 }
 
-fn split_location(spec: &str) -> CkResult<(Option<bool>, String)> {
-    let spec = spec.trim();
-    let (location, name) = if let Some(name) = spec.strip_prefix("out/") {
-        (Some(true), name)
-    } else if let Some(name) = spec.strip_prefix("work/") {
-        (Some(false), name)
-    } else {
-        (None, spec)
-    };
-    Ok((location, validate_partition_name(name)?))
+fn push_unique_dir<'a>(list: &mut Vec<&'a Path>, dir: &'a Path) {
+    if !list.contains(&dir) {
+        list.push(dir);
+    }
 }
 
-fn resolve_file(work_dir: &Path, output_dir: &Path, spec: &str, unpack: bool) -> CkResult<PathBuf> {
-    let (location, valid) = split_location(spec)?;
-    let dirs = match location {
-        Some(true) => vec![output_dir],
-        Some(false) => vec![work_dir],
-        None if unpack => vec![work_dir, output_dir],
-        None => vec![output_dir, work_dir],
-    };
-    for dir in &dirs {
+fn resolve_file(dirs: &ProjectDirs, spec: &str, unpack: bool) -> CkResult<PathBuf> {
+    let (stage, valid) = parse_stage_spec(spec)?;
+    let mut search: Vec<&Path> = Vec::new();
+    match stage {
+        Some(STAGE_SOURCE) => push_unique_dir(&mut search, &dirs.source),
+        Some(STAGE_IMAGES) => push_unique_dir(&mut search, &dirs.images),
+        Some(STAGE_OUTPUT) => push_unique_dir(&mut search, &dirs.output),
+        Some(STAGE_WORK) => push_unique_dir(&mut search, &dirs.work),
+        Some(STAGE_UNPACKED) => {
+            return Err(CkError::InvalidArgument(format!(
+                "'{spec}' refers to an unpacked directory, not an image file"
+            )));
+        }
+        None if unpack => {
+            push_unique_dir(&mut search, &dirs.images);
+            push_unique_dir(&mut search, &dirs.source);
+            push_unique_dir(&mut search, &dirs.work);
+            push_unique_dir(&mut search, &dirs.output);
+        }
+        None => {
+            push_unique_dir(&mut search, &dirs.output);
+            push_unique_dir(&mut search, &dirs.images);
+            push_unique_dir(&mut search, &dirs.source);
+            push_unique_dir(&mut search, &dirs.work);
+        }
+        _ => {}
+    }
+
+    for dir in &search {
         let exact = dir.join(&valid);
         if exact.is_file() {
             return Ok(exact);
@@ -685,7 +986,7 @@ fn resolve_file(work_dir: &Path, output_dir: &Path, spec: &str, unpack: bool) ->
         ".app",
         ".mpk",
     ];
-    for dir in &dirs {
+    for dir in &search {
         for ext in if unpack { EXTS } else { &[".img"] } {
             let cand = dir.join(format!("{valid}{ext}"));
             if cand.is_file() {
@@ -719,13 +1020,13 @@ pub fn unpack_partitions(
     sink: &dyn ProgressSink,
 ) -> CkResult<Vec<PathBuf>> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let output_dir = project_output_dir(settings, project)?;
-    let config_dir = project_config_dir(settings, project)?;
-    if !work_dir.is_dir() {
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    if !dirs.work.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
-    fs::create_dir_all(&config_dir)?;
+    fs::create_dir_all(&dirs.config)?;
+    fs::create_dir_all(&dirs.images)?;
+    fs::create_dir_all(&dirs.unpacked)?;
 
     let source_kind = req
         .source_kind
@@ -740,11 +1041,11 @@ pub fn unpack_partitions(
     };
     if let Some((format, names)) = container {
         let mut inner = Vec::new();
-        let mut location = None;
+        let mut stage_loc: Option<&'static str> = None;
         for spec in &req.partitions {
-            let (prefix, name) = split_location(spec)?;
-            if let Some(out) = prefix {
-                if location.replace(out).is_some_and(|prev| prev != out) {
+            let (prefix, name) = parse_stage_spec(spec)?;
+            if let Some(st) = prefix {
+                if stage_loc.replace(st).is_some_and(|prev| prev != st) {
                     return Err(CkError::InvalidArgument(
                         "conflicting container locations".into(),
                     ));
@@ -756,19 +1057,31 @@ pub fn unpack_partitions(
                 inner.push(name.strip_suffix(".img").unwrap_or(&name).to_owned());
             }
         }
-        let src = [(&work_dir, false), (&output_dir, true)]
+        let mut search: Vec<&Path> = Vec::new();
+        match stage_loc {
+            Some(STAGE_SOURCE) => push_unique_dir(&mut search, &dirs.source),
+            Some(STAGE_IMAGES) => push_unique_dir(&mut search, &dirs.images),
+            Some(STAGE_OUTPUT) => push_unique_dir(&mut search, &dirs.output),
+            Some(STAGE_WORK) => push_unique_dir(&mut search, &dirs.work),
+            _ => {
+                push_unique_dir(&mut search, &dirs.source);
+                push_unique_dir(&mut search, &dirs.images);
+                push_unique_dir(&mut search, &dirs.work);
+                push_unique_dir(&mut search, &dirs.output);
+            }
+        }
+        let src = search
             .into_iter()
-            .filter(|(_, out)| location.is_none_or(|selected| selected == *out))
-            .find_map(|(dir, _)| find_file_with_format(dir, format, names))
+            .find_map(|dir| find_file_with_format(dir, format, names))
             .ok_or_else(|| CkError::NotFound(format!("{} not found in project", names[0])))?;
-        sink.info(&format!("Extracting {}", src.display()));
+        sink.info(&format!("Extracting {} -> {}", src.display(), dirs.images.display()));
         let filter = (!inner.is_empty()).then_some(inner.as_slice());
         let outputs = match format {
             ImageFormat::Payload => {
-                extract_payload_partitions(&src, &work_dir, filter, true, sink)?
+                extract_payload_partitions(&src, &dirs.images, filter, true, sink)?
             }
-            ImageFormat::Super => unpack_super(&src, &work_dir, filter, sink)?,
-            ImageFormat::UpdateApp => extract_update_app(&src, &work_dir, filter, sink)?,
+            ImageFormat::Super => unpack_super(&src, &dirs.images, filter, sink)?,
+            ImageFormat::UpdateApp => extract_update_app(&src, &dirs.images, filter, sink)?,
             _ => unreachable!(),
         };
         if outputs.is_empty() {
@@ -786,21 +1099,39 @@ pub fn unpack_partitions(
 
     // Auto / per-partition unpack
     let targets: Vec<CkResult<PathBuf>> = if req.partitions.is_empty() {
-        collect_top_level_files(&work_dir)
-            .into_iter()
-            .filter(|p| {
+        let mut auto_dirs: Vec<&Path> = Vec::new();
+        if dirs.layered {
+            push_unique_dir(&mut auto_dirs, &dirs.images);
+            push_unique_dir(&mut auto_dirs, &dirs.source);
+            push_unique_dir(&mut auto_dirs, &dirs.work);
+        } else {
+            push_unique_dir(&mut auto_dirs, &dirs.work);
+        }
+        let mut found = Vec::new();
+        for dir in auto_dirs {
+            for p in collect_top_level_files(dir) {
                 let fname = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                !fname.starts_with('.') && !is_non_partition_metadata_file(&fname)
-            })
-            .map(Ok)
-            .collect()
+                if fname.starts_with('.') || is_non_partition_metadata_file(&fname) {
+                    continue;
+                }
+                // Skip kept original firmware archives (.zip/.tgz/.tar.*) in source/ during auto-unpack-all.
+                if dir == dirs.source && is_archive_like_name(&fname) {
+                    continue;
+                }
+                found.push(Ok(p));
+            }
+            if dirs.layered && !found.is_empty() && dir == dirs.images {
+                break;
+            }
+        }
+        found
     } else {
         req.partitions
             .iter()
-            .map(|spec| resolve_file(&work_dir, &output_dir, spec, true))
+            .map(|spec| resolve_file(&dirs, spec, true))
             .collect()
     };
 
@@ -810,7 +1141,7 @@ pub fn unpack_partitions(
         ));
     }
 
-    let mut parts_info = load_parts_info(&config_dir);
+    let mut parts_info = load_parts_info(&dirs.config);
     let mut produced = Vec::new();
     let total = targets.len();
 
@@ -832,32 +1163,32 @@ pub fn unpack_partitions(
             fname
         ));
 
-        let mut decoded = DecodedImage::open(&src_path, &work_dir, &part_name, "auto", sink)?;
+        let mut decoded = DecodedImage::open(&src_path, &dirs.images, &part_name, "auto", sink)?;
         let mut fmt = detect_file_format(&decoded.path)?;
         if fmt == ImageFormat::Sparse {
             if inspect_super(&decoded.path).is_ok() {
                 fmt = ImageFormat::Super;
             } else {
-                decoded.expand_sparse(&work_dir, sink)?;
+                decoded.expand_sparse(&dirs.images, sink)?;
                 fmt = detect_file_format(&decoded.path)?;
             }
         }
         let current = decoded.path;
-        let out_part_dir = work_dir.join(&part_name);
+        let out_part_dir = dirs.unpacked.join(&part_name);
         let raw_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
 
         // Step C: dispatch format-specific extractor
         match fmt {
             ImageFormat::Payload => {
-                let outs = extract_payload_partitions(&current, &work_dir, None, true, sink)?;
+                let outs = extract_payload_partitions(&current, &dirs.images, None, true, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Super => {
-                let outs = unpack_super(&current, &work_dir, None, sink)?;
+                let outs = unpack_super(&current, &dirs.images, None, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::UpdateApp => {
-                let outs = extract_update_app(&current, &work_dir, None, sink)?;
+                let outs = extract_update_app(&current, &dirs.images, None, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Ext4 => {
@@ -877,7 +1208,7 @@ pub fn unpack_partitions(
                         source_format: Some("ext4".into()),
                     },
                 );
-                let summary = extract_ext4(&current, &out_part_dir, &config_dir, &part_name, sink)?;
+                let summary = extract_ext4(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
                 sink.info(&format!(
                     "Extracted EXT4 {part_name}: {} files, {} dirs, {} symlinks",
                     summary.files, summary.dirs, summary.symlinks
@@ -901,7 +1232,7 @@ pub fn unpack_partitions(
                         source_format: Some("erofs".into()),
                     },
                 );
-                match extract_erofs(&current, &out_part_dir, &config_dir, &part_name, sink) {
+                match extract_erofs(&current, &out_part_dir, &dirs.config, &part_name, sink) {
                     Ok(summary) => {
                         sink.info(&format!(
                             "Extracted EROFS {part_name} (builtin): {} files, {} dirs, {} symlinks",
@@ -938,7 +1269,7 @@ pub fn unpack_partitions(
                         source_format: Some("f2fs".into()),
                     },
                 );
-                let summary = extract_f2fs(&current, &out_part_dir, &config_dir, &part_name, sink)?;
+                let summary = extract_f2fs(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
                 sink.info(&format!(
                     "Extracted F2FS {part_name} (builtin): {} files, {} dirs, {} symlinks",
                     summary.files, summary.dirs, summary.symlinks
@@ -980,7 +1311,7 @@ pub fn unpack_partitions(
                 produced.push(out_part_dir);
             }
             ImageFormat::Logo => {
-                let origin_backup = config_dir.join(format!("{part_name}_origin.img"));
+                let origin_backup = dirs.config.join(format!("{part_name}_origin.img"));
                 let _ = fs::copy(&current, &origin_backup);
                 parts_info.insert(
                     part_name.clone(),
@@ -1023,7 +1354,7 @@ pub fn unpack_partitions(
                 produced.push(out_part_dir);
             }
             ImageFormat::Gpt => {
-                let outs = extract_gpt_partitions(&current, &work_dir, None, sink)?;
+                let outs = extract_gpt_partitions(&current, &dirs.images, None, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Romfs => {
@@ -1041,23 +1372,23 @@ pub fn unpack_partitions(
                 produced.push(out_part_dir);
             }
             ImageFormat::Amlogic => {
-                let outs = extract_amlogic(&current, &work_dir, sink)?;
+                let outs = extract_amlogic(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Allwinner => {
-                let outs = extract_allwinner(&current, &work_dir, sink)?;
+                let outs = extract_allwinner(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Kdz => {
-                let outs = extract_kdz(&current, &work_dir, sink)?;
+                let outs = extract_kdz(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Dz => {
-                let outs = extract_dz(&current, &work_dir, sink)?;
+                let outs = extract_dz(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Pac => {
-                let outs = extract_pac(&current, &work_dir, sink)?;
+                let outs = extract_pac(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::RkRsce => {
@@ -1065,7 +1396,7 @@ pub fn unpack_partitions(
                 produced.push(out_part_dir);
             }
             ImageFormat::Rkfw | ImageFormat::Rkaf => {
-                let outs = extract_rk_firmware(&current, &work_dir, sink)?;
+                let outs = extract_rk_firmware(&current, &dirs.images, sink)?;
                 produced.extend(outs);
             }
             ImageFormat::Mpk => {
@@ -1075,7 +1406,7 @@ pub fn unpack_partitions(
             other => {
                 // If an outer wrapper (zst/sdat/sparse) was unwrapped, keep the raw .img!
                 if let Some(temp) = decoded.staged {
-                    let final_raw = work_dir.join(format!("{part_name}.img"));
+                    let final_raw = dirs.images.join(format!("{part_name}.img"));
                     sink.check_canceled()?;
                     temp.persist(&final_raw).map_err(|err| err.error)?;
                     sink.info(&format!(
@@ -1097,7 +1428,7 @@ pub fn unpack_partitions(
                 "no partitions extracted from {fname}"
             )));
         }
-        save_parts_info(&config_dir, &parts_info)?;
+        save_parts_info(&dirs.config, &parts_info)?;
         sink.check_canceled()?;
         if req.delete_source {
             remove_sources(
@@ -1186,9 +1517,10 @@ pub fn pack_partitions(
     sink: &dyn ProgressSink,
 ) -> CkResult<Vec<PathBuf>> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let output_dir = project_output_dir(settings, project)?;
-    let config_dir = project_config_dir(settings, project)?;
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    let work_dir = dirs.work.clone();
+    let output_dir = dirs.output.clone();
+    let config_dir = dirs.config.clone();
     if !work_dir.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
@@ -1208,14 +1540,7 @@ pub fn pack_partitions(
 
     for (idx, raw_name) in req.partitions.iter().enumerate() {
         sink.check_canceled()?;
-        let part_name = validate_partition_name(raw_name)?;
-        let src_dir = work_dir.join(&part_name);
-        if !src_dir.is_dir() {
-            return Err(CkError::NotFound(format!(
-                "unpacked partition directory not found: {}",
-                src_dir.display()
-            )));
-        }
+        let (part_name, src_dir) = dirs.resolve_unpacked_dir(raw_name)?;
 
         let kind = detect_unpacked_kind(&src_dir, &part_name, &parts_info, req);
         sink.info(&format!(
@@ -1476,6 +1801,8 @@ pub fn pack_partitions(
             "logo" => {
                 let origin = [
                     config_dir.join(format!("{part_name}_origin.img")),
+                    dirs.images.join(format!("{part_name}.img")),
+                    dirs.source.join(format!("{part_name}.img")),
                     work_dir.join(format!("{part_name}.img")),
                 ]
                 .into_iter()
@@ -1671,9 +1998,9 @@ pub fn convert_images(
     sink: &dyn ProgressSink,
 ) -> CkResult<Vec<PathBuf>> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let output_dir = project_output_dir(settings, project)?;
-    if !work_dir.is_dir() {
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    let output_dir = dirs.output.clone();
+    if !dirs.work.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
     fs::create_dir_all(&output_dir)?;
@@ -1698,7 +2025,7 @@ pub fn convert_images(
 
     for (idx, file_spec) in req.files.iter().enumerate() {
         sink.check_canceled()?;
-        let src_path = resolve_file(&work_dir, &output_dir, file_spec, false)?;
+        let src_path = resolve_file(&dirs, file_spec, false)?;
         let fname = src_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1808,9 +2135,9 @@ pub fn pack_super(
     sink: &dyn ProgressSink,
 ) -> CkResult<SuperInfo> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let output_dir = project_output_dir(settings, project)?;
-    if !work_dir.is_dir() {
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    let output_dir = dirs.output.clone();
+    if !dirs.work.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
     fs::create_dir_all(&output_dir)?;
@@ -1836,7 +2163,7 @@ pub fn pack_super(
     let mut min_required = ONE_MIB; // 1 MiB metadata prefix
 
     for raw in &req.partitions {
-        let img_path = resolve_file(&work_dir, &output_dir, raw, false)?;
+        let img_path = resolve_file(&dirs, raw, false)?;
         let fname = img_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -2076,7 +2403,7 @@ fn should_exclude_from_rom_zip(path: &Path) -> bool {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    if is_host_junk_name(&raw_name) {
+    if raw_name.starts_with('.') || is_host_junk_name(&raw_name) {
         return true;
     }
     let lower = raw_name.to_ascii_lowercase();
@@ -2086,6 +2413,12 @@ fn should_exclude_from_rom_zip(path: &Path) -> bool {
         || lower == "otacert"
         || lower == "care_map"
         || lower == "apex_info"
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar")
     {
         return true;
     }
@@ -2094,6 +2427,36 @@ fn should_exclude_from_rom_zip(path: &Path) -> bool {
         return true;
     }
     matches!(detect_file_format(path), Ok(ImageFormat::Payload))
+}
+
+fn is_dynamic_logical_partition_name(part_name: &str) -> bool {
+    let lower = part_name.to_ascii_lowercase();
+    let base = lower
+        .strip_suffix("_a")
+        .or_else(|| lower.strip_suffix("_b"))
+        .unwrap_or(&lower);
+    matches!(
+        base,
+        "system"
+            | "system_ext"
+            | "product"
+            | "vendor"
+            | "odm"
+            | "mi_ext"
+            | "vendor_dlkm"
+            | "odm_dlkm"
+            | "system_dlkm"
+            | "my_product"
+            | "my_stock"
+            | "my_bigball"
+            | "my_carrier"
+            | "my_company"
+            | "my_engineering"
+            | "my_heytap"
+            | "my_manifest"
+            | "my_preload"
+            | "my_region"
+    )
 }
 
 fn sdat_companion_partition_name(file_name_lower: &str) -> Option<&str> {
@@ -2115,6 +2478,41 @@ fn sdat_companion_partition_name(file_name_lower: &str) -> Option<&str> {
     None
 }
 
+fn collect_top_level_zip_candidates(
+    dir: &Path,
+    zip_path: &Path,
+    hybrid_mode: bool,
+    sink: &dyn ProgressSink,
+) -> CkResult<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        sink.check_canceled()?;
+        let entry = entry?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            // Never descend into unpacked partition directories (system/, vendor/, etc.)
+            continue;
+        }
+        let p = entry.path();
+        let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if p == zip_path
+            || same_file_identity(&p, zip_path)
+            || should_exclude_from_rom_zip(&p)
+            || (hybrid_mode && matches!(fname_lower.as_str(), "flash_all.sh" | "flash_all.bat"))
+        {
+            continue;
+        }
+        out.push(p);
+    }
+    out.sort();
+    Ok(out)
+}
+
 pub fn pack_rom_zip(
     settings: &KitchenSettings,
     project: &str,
@@ -2122,12 +2520,12 @@ pub fn pack_rom_zip(
     sink: &dyn ProgressSink,
 ) -> CkResult<PathBuf> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let output_dir = project_output_dir(settings, project)?;
-    if !work_dir.is_dir() {
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    if !dirs.work.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
-    fs::create_dir_all(&output_dir)?;
+    fs::create_dir_all(&dirs.output)?;
+    fs::create_dir_all(&dirs.dist)?;
 
     let zip_path = match req
         .output_path
@@ -2136,22 +2534,27 @@ pub fn pack_rom_zip(
         .filter(|s| !s.is_empty())
     {
         Some(custom) => PathBuf::from(custom),
-        None => output_dir.join(format!("{project}_rom.zip")),
+        None => dirs.dist.join(format!("{project}_rom.zip")),
     };
     ensure_parent_dir(&zip_path)?;
 
-    let mut raw_files = Vec::new();
-    // A split project can have an installer in work/ and packed images in output/.
     let has_installer =
         |root: &Path| root.join(UPDATE_BINARY).is_file() || root.join(UPDATER_SCRIPT).is_file();
-    let meta_root = if has_installer(&output_dir)
-        || (!has_installer(&work_dir) && output_dir.join("META-INF").is_dir())
-    {
-        &output_dir
+    let meta_root = if has_installer(&dirs.output) {
+        &dirs.output
+    } else if has_installer(&dirs.source) {
+        &dirs.source
+    } else if has_installer(&dirs.work) {
+        &dirs.work
+    } else if dirs.output.join("META-INF").is_dir() {
+        &dirs.output
+    } else if dirs.source.join("META-INF").is_dir() {
+        &dirs.source
     } else {
-        &work_dir
+        &dirs.work
     };
     let meta_dir = meta_root.join("META-INF");
+    let mut meta_files = Vec::new();
     if !req.hybrid_mode && meta_dir.is_dir() {
         for entry in WalkDir::new(&meta_dir).follow_links(false) {
             sink.check_canceled()?;
@@ -2160,78 +2563,143 @@ pub fn pack_rom_zip(
                 && !is_host_junk_name(&entry.file_name().to_string_lossy())
                 && !same_file_identity(entry.path(), &zip_path)
             {
-                raw_files.push(entry.into_path());
+                meta_files.push(entry.into_path());
             }
         }
-    }
-    for entry in WalkDir::new(&output_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            if name.starts_with('.') || is_host_junk_name(&name) {
-                return false;
-            }
-            if e.file_type().is_dir() && name.eq_ignore_ascii_case("META-INF") {
-                return false;
-            }
-            if e.depth() == 1
-                && e.file_type().is_dir()
-                && matches!(
-                    name.as_ref(),
-                    CONFIG_DIR_NAME | OUTPUT_DIR_NAME | APK_BACKUP_DIR | "fastboot_scripts"
-                )
-            {
-                return false;
-            }
-            true
-        })
-    {
-        sink.check_canceled()?;
-        let entry = entry.map_err(|err| CkError::Other(err.to_string()))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let p = entry.path();
-        if p == zip_path
-            || same_file_identity(p, &zip_path)
-            || should_exclude_from_rom_zip(p)
-            || (req.hybrid_mode
-                && entry.depth() == 1
-                && matches!(
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "flash_all.sh" | "flash_all.bat"
-                ))
-        {
-            continue;
-        }
-        raw_files.push(p.to_path_buf());
+        meta_files.sort();
     }
 
-    // Deduplicate partition artifacts: if <part>.img is packaged in the same directory,
-    // skip orphan <part>.new.dat*, <part>.transfer.list, and <part>.patch.dat.
-    let mut img_partitions: HashSet<(Option<PathBuf>, String)> = HashSet::new();
-    for p in &raw_files {
+    let mut raw_image_files: Vec<PathBuf> = Vec::new();
+    let explicit_selection = !req.images.is_empty();
+    if explicit_selection {
+        let mut seen_names: HashSet<String> = HashSet::new();
+        for spec in &req.images {
+            sink.check_canceled()?;
+            let p = resolve_file(&dirs, spec, false)?;
+            if p == zip_path || same_file_identity(&p, &zip_path) || should_exclude_from_rom_zip(&p)
+            {
+                return Err(CkError::InvalidArgument(format!(
+                    "file '{}' cannot be packaged into ROM ZIP",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )));
+            }
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if seen_names.insert(fname.clone()) {
+                raw_image_files.push(p.clone());
+            }
+            // Pull SDAT companion files from the same directory if selecting a .new.dat* file.
+            if let Some(stem) = sdat_companion_partition_name(&fname) {
+                if let Some(parent) = p.parent() {
+                    for suffix in [".transfer.list", ".patch.dat"] {
+                        let comp = parent.join(format!("{stem}{suffix}"));
+                        if comp.is_file() {
+                            let cname = comp
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if seen_names.insert(cname) {
+                                raw_image_files.push(comp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if dirs.layered {
+        // Layered auto-selection: output/ takes precedence over images/; fallback to source/ if both empty.
+        let mut seen_parts: HashSet<String> = HashSet::new();
+        for p in collect_top_level_zip_candidates(&dirs.output, &zip_path, req.hybrid_mode, sink)? {
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            seen_parts.insert(derive_partition_name(&fname).to_ascii_lowercase());
+            raw_image_files.push(p);
+        }
+        for p in collect_top_level_zip_candidates(&dirs.images, &zip_path, req.hybrid_mode, sink)? {
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let part = derive_partition_name(&fname).to_ascii_lowercase();
+            if seen_parts.insert(part) {
+                raw_image_files.push(p);
+            }
+        }
+        // Seamless fallback for legacy pre-Layered projects whose images sit at the project root.
+        for p in collect_top_level_zip_candidates(&dirs.work, &zip_path, req.hybrid_mode, sink)? {
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let part = derive_partition_name(&fname).to_ascii_lowercase();
+            if seen_parts.insert(part) {
+                raw_image_files.push(p);
+            }
+        }
+        if raw_image_files.is_empty() {
+            raw_image_files.extend(collect_top_level_zip_candidates(
+                &dirs.source,
+                &zip_path,
+                req.hybrid_mode,
+                sink,
+            )?);
+        }
+    } else {
+        raw_image_files.extend(collect_top_level_zip_candidates(
+            &dirs.output,
+            &zip_path,
+            req.hybrid_mode,
+            sink,
+        )?);
+    }
+
+    // In auto mode, if super.img is present, omit logical dynamic partition images
+    // (system/vendor/product/...) so they are not flashed twice or against missing block devices.
+    if !explicit_selection {
+        let has_super = raw_image_files.iter().any(|p| {
+            p.file_name()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case("super.img"))
+                .unwrap_or(false)
+        });
+        if has_super {
+            let before_cnt = raw_image_files.len();
+            raw_image_files.retain(|p| {
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let part = derive_partition_name(&fname);
+                !is_dynamic_logical_partition_name(&part)
+            });
+            let skipped = before_cnt.saturating_sub(raw_image_files.len());
+            if skipped > 0 {
+                sink.info(&format!(
+                    "Detected super.img; auto-skipped {skipped} standalone dynamic logical partition file(s)"
+                ));
+            }
+        }
+    }
+
+    // Deduplicate partition artifacts: if <part>.img is packaged, skip orphan SDAT files.
+    let mut img_partitions: HashSet<String> = HashSet::new();
+    for p in &raw_image_files {
         if let Some(fname) = p
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
         {
             if let Some(part) = fname.strip_suffix(".img") {
                 if !part.is_empty() {
-                    img_partitions.insert((p.parent().map(Path::to_path_buf), part.to_string()));
+                    img_partitions.insert(part.to_string());
                 }
             }
         }
     }
 
-    let mut files: Vec<PathBuf> = raw_files
+    let mut image_files: Vec<PathBuf> = raw_image_files
         .into_iter()
         .filter(|p| {
             if !req.hybrid_mode {
@@ -2242,21 +2710,21 @@ pub fn pack_rom_zip(
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
             if let Some(part) = sdat_companion_partition_name(&fname_lower) {
-                let key = (p.parent().map(Path::to_path_buf), part.to_string());
-                if img_partitions.contains(&key) {
+                if img_partitions.contains(part) {
                     return false;
                 }
             }
             true
         })
         .collect();
+    image_files.sort();
 
-    if files.is_empty() {
+    let total_files = meta_files.len() + image_files.len();
+    if total_files == 0 {
         return Err(CkError::NotFound(
-            "no files available in output directory to pack into ZIP".into(),
+            "no files available to pack into ZIP".into(),
         ));
     }
-    files.sort();
 
     let mut zip = ZipWriter::new(temp_file_for(&zip_path)?);
     let threshold_bytes = req.zstd_threshold_mb.unwrap_or(200).saturating_mul(ONE_MIB);
@@ -2264,25 +2732,35 @@ pub fn pack_rom_zip(
     let mut buf = vec![0u8; 256 * 1024];
     let generate_installer = req.hybrid_mode || !has_installer(meta_root);
     let mut seen = HashSet::new();
+    let mut processed = 0usize;
 
-    for (idx, path) in files.iter().enumerate() {
+    for path in &meta_files {
         sink.check_canceled()?;
-        let root = if path.starts_with(&meta_dir) {
-            meta_root
-        } else {
-            &output_dir
-        };
         let rel = path
-            .strip_prefix(root)
+            .strip_prefix(meta_root)
             .map_err(|_| CkError::InvalidPath(path.clone()))?
             .to_string_lossy()
             .replace('\\', "/");
+        zip_add_file(&mut zip, path, &rel, &mut buf, sink)?;
+        processed += 1;
+        sink.progress(
+            Some(processed as f32 / total_files as f32 * 95.0),
+            &format!("Adding {rel}"),
+        );
+    }
+
+    for path in &image_files {
+        sink.check_canceled()?;
+        let rel = path
+            .file_name()
+            .ok_or_else(|| CkError::InvalidPath(path.clone()))?
+            .to_string_lossy()
+            .to_string();
         let lower = rel.to_ascii_lowercase();
-        let image = !rel.contains('/') && lower.ends_with(".img");
-        let dat = !rel.contains('/')
-            && [".new.dat", ".new.dat.br", ".new.dat.xz", ".new.dat.zst"]
-                .iter()
-                .any(|suffix| lower.ends_with(suffix));
+        let image = lower.ends_with(".img");
+        let dat = [".new.dat", ".new.dat.br", ".new.dat.xz", ".new.dat.zst"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix));
         if !(req.hybrid_mode && image) {
             zip_add_file(&mut zip, path, &rel, &mut buf, sink)?;
         }
@@ -2290,9 +2768,12 @@ pub fn pack_rom_zip(
         if generate_installer && (image || (!req.hybrid_mode && dat)) {
             let part = derive_partition_name(&rel);
             check_script_name(&part)?;
-            if dat
-                && img_partitions.contains(&(Some(output_dir.clone()), part.to_ascii_lowercase()))
-            {
+            if dat && img_partitions.contains(&part.to_ascii_lowercase()) {
+                processed += 1;
+                sink.progress(
+                    Some(processed as f32 / total_files as f32 * 95.0),
+                    &format!("Adding {rel}"),
+                );
                 continue;
             }
             if !seen.insert(part.to_ascii_lowercase()) {
@@ -2304,13 +2785,13 @@ pub fn pack_rom_zip(
             // for sparse or block-OTA inputs, so store a separate raw entry then.
             let mut raw = DecodedImage::open(
                 path,
-                &output_dir,
+                &dirs.output,
                 &part,
                 if dat { "auto" } else { "raw" },
                 sink,
             )?;
             if detect_file_format(&raw.path)? == ImageFormat::Sparse {
-                raw.expand_sparse(&output_dir, sink)?;
+                raw.expand_sparse(&dirs.output, sink)?;
             }
             let raw_size = raw.path.metadata()?.len();
             if raw_size == 0 {
@@ -2343,8 +2824,9 @@ pub fn pack_rom_zip(
                 compressed,
             });
         }
+        processed += 1;
         sink.progress(
-            Some((idx + 1) as f32 / files.len() as f32 * 95.0),
+            Some(processed as f32 / total_files as f32 * 95.0),
             &format!("Adding {rel}"),
         );
     }
@@ -2433,9 +2915,9 @@ pub fn patch_metadata(
     sink: &dyn ProgressSink,
 ) -> CkResult<Vec<PartitionPatchOutcome>> {
     sink.check_canceled()?;
-    let work_dir = project_work_dir(settings, project)?;
-    let config_dir = project_config_dir(settings, project)?;
-    if !work_dir.is_dir() {
+    let dirs = ProjectDirs::resolve(settings, project)?;
+    let config_dir = dirs.config.clone();
+    if !dirs.work.is_dir() {
         return Err(CkError::NotFound(format!("project '{project}' not found")));
     }
     fs::create_dir_all(&config_dir)?;
@@ -2451,14 +2933,7 @@ pub fn patch_metadata(
 
     for (idx, raw_name) in req.partitions.iter().enumerate() {
         sink.check_canceled()?;
-        let part_name = validate_partition_name(raw_name)?;
-        let part_dir = work_dir.join(&part_name);
-        if !part_dir.is_dir() {
-            return Err(CkError::NotFound(format!(
-                "unpacked partition directory not found: {}",
-                part_dir.display()
-            )));
-        }
+        let (part_name, part_dir) = dirs.resolve_unpacked_dir(raw_name)?;
 
         let fs_rep = if req.patch_fs_config {
             let p = config_dir.join(format!("{part_name}_fs_config"));

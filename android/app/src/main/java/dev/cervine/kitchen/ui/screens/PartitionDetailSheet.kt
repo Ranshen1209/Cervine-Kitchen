@@ -73,13 +73,13 @@ fun PartitionDetailSheet(
     var details by remember { mutableStateOf<PartitionDetailsDto?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(partition?.fileName, partition?.inOutput, activeProject, reloadNonce) {
+    LaunchedEffect(partition?.entrySpec, partition?.inOutput, activeProject, reloadNonce) {
         val target = partition ?: return@LaunchedEffect
         val project = activeProject ?: return@LaunchedEffect
         loading = true
         errorMessage = null
         details = null
-        actions.inspectPartitionEntryDetails(project, target.fileName, target.inOutput)
+        actions.inspectPartitionEntryDetails(project, target.entrySpec, target.inOutput)
             .onSuccess { result ->
                 details = result
                 loading = false
@@ -92,7 +92,7 @@ fun PartitionDetailSheet(
 
     WindowBottomSheet(
         show = partition != null,
-        title = active?.let { "分区 ${if (it.inOutput) "output/" else ""}${it.fileName}" } ?: "分区详情",
+        title = active?.let { "分区 ${it.entrySpec}" } ?: "分区详情",
         onDismissRequest = onDismiss,
     ) {
         if (active == null) return@WindowBottomSheet
@@ -151,12 +151,29 @@ fun PartitionDetailSheet(
                     if (active.hasFileContexts) {
                         KitchenPill(text = "contexts", tone = BadgeTone.ACCENT, mono = true)
                     }
+                    KitchenPill(
+                        text = active.stageLabel,
+                        tone = when (active.resolvedStage) {
+                            "source" -> BadgeTone.WARNING
+                            "output" -> BadgeTone.INFO
+                            "unpacked" -> BadgeTone.SUCCESS
+                            else -> BadgeTone.NEUTRAL
+                        },
+                        mono = active.stageLabel.endsWith("/"),
+                    )
                     if (!active.fsTypeHint.isNullOrBlank()) {
                         KitchenPill(text = active.fsTypeHint.uppercase(), tone = BadgeTone.NEUTRAL, mono = true)
                     }
-                    if (active.inOutput) {
-                        KitchenPill(text = "输出区", tone = BadgeTone.INFO)
-                    }
+                }
+                if (active.path.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    KitchenHairline()
+                    Spacer(Modifier.height(6.dp))
+                    DetailRowItem(
+                        key = "绝对路径（点击复制）",
+                        value = active.path,
+                        onCopy = onCopyText,
+                    )
                 }
             }
 
@@ -174,7 +191,7 @@ fun PartitionDetailSheet(
                             compact = true,
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                val targetSpec = active.fileName.ifBlank { active.name }
+                                val targetSpec = active.entrySpec
                                 onDismiss()
                                 actions.unpackPartitions(
                                     UnpackRequestDto(partitions = listOf(targetSpec)),
@@ -214,6 +231,26 @@ fun PartitionDetailSheet(
                         compact = true,
                         modifier = Modifier.weight(1f),
                         onClick = { onRequestDelete(active) },
+                    )
+                }
+                if (!active.isUnpackedDir && active.isContainer) {
+                    KitchenButton(
+                        text = "解包并删除源容器（释放空间）",
+                        icon = KitchenIcons.Unpack,
+                        style = ButtonStyle.SECONDARY,
+                        enabled = !taskBusy,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val targetSpec = active.entrySpec
+                            onDismiss()
+                            actions.unpackPartitions(
+                                UnpackRequestDto(
+                                    partitions = listOf(targetSpec),
+                                    deleteSource = true,
+                                ),
+                            )
+                        },
                     )
                 }
             }

@@ -2,6 +2,7 @@ package dev.cervine.kitchen.data
 
 import android.content.Context
 import android.net.Uri
+import dev.cervine.kitchen.BuildConfig
 import dev.cervine.kitchen.service.KitchenForegroundService
 import dev.cervine.kitchen.service.KitchenNotifications
 import dev.cervine.kitchen.tile.KitchenTileHelper
@@ -16,9 +17,11 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -80,9 +83,17 @@ class KitchenRepository(
             maxThreads = prefs.loadMaxThreads(),
             effectiveThreads = KitchenPrefs.recommendedAutoThreads(),
             appearance = prefs.loadAppearance(),
+            appUpdate = AppUpdateState(
+                currentVersion = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+            ),
         ),
     )
     override val uiState: StateFlow<KitchenUiState> = _uiState.asStateFlow()
+
+    @Volatile
+    private var updateDownloadJob: Job? = null
+    private val updateDownloadCanceled = AtomicBoolean(false)
 
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     override val toasts: SharedFlow<String> = _toasts.asSharedFlow()
@@ -133,10 +144,15 @@ class KitchenRepository(
             } catch (t: Throwable) {
                 appendLog("error", "引擎初始化失败: ${formatError(t)}")
             }
+            val now = System.currentTimeMillis()
+            if (now - prefs.loadLastUpdateCheckMs() >= AUTO_UPDATE_CHECK_INTERVAL_MS) {
+                checkAppUpdate(manual = false)
+            }
         }
     }
 
     fun shutdown() {
+        cancelAppUpdateDownload()
         cancelActiveTask()
         runCatching { bridge?.close() }
         bridge = null
@@ -377,6 +393,9 @@ class KitchenRepository(
                         effectiveThreads = effective,
                     )
                 }
+                if (patch.projectStructure != null) {
+                    refreshAllInternal(silent = true)
+                }
                 appendLog("info", "已更新引擎配置")
                 emitToast("引擎设置已保存")
             } catch (t: Throwable) {
@@ -392,7 +411,8 @@ class KitchenRepository(
             try {
                 val freedStage = SafStorageBridge.clearStageCache(appContext)
                 val freedShare = SafStorageBridge.clearStageCache(appContext, "share")
-                val totalFreed = freedStage + freedShare
+                val freedUpdates = SafStorageBridge.clearStageCache(appContext, "updates")
+                val totalFreed = freedStage + freedShare + freedUpdates
                 refreshAllInternal(silent = true)
                 val msg = "已清理临时缓存 (${formatBytes(totalFreed)})"
                 appendLog("info", msg)
@@ -1300,6 +1320,187 @@ class KitchenRepository(
         _uiState.update { it.copy(logs = snapshot) }
     }
 
+    override fun checkAppUpdate(manual: Boolean) {
+        val curStatus = _uiState.value.appUpdate.status
+        if (curStatus == AppUpdateStatus.CHECKING ||
+            curStatus == AppUpdateStatus.DOWNLOADING ||
+            curStatus == AppUpdateStatus.VERIFYING
+        ) {
+            return
+        }
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        status = AppUpdateStatus.CHECKING,
+                        error = null,
+                    ),
+                )
+            }
+            try {
+                val result = KitchenUpdateManager.checkForUpdate(
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    cacheDir = appContext.cacheDir,
+                )
+                prefs.saveLastUpdateCheckMs(System.currentTimeMillis())
+                val skippedVer = prefs.loadSkippedUpdateVersion()
+                val shouldSuppressPrompt = !manual &&
+                    !result.mandatory &&
+                    result.latestVersion != null &&
+                    result.latestVersion == skippedVer
+                val finalState = result.copy(promptDismissed = shouldSuppressPrompt)
+                _uiState.update { it.copy(appUpdate = finalState) }
+                when (finalState.status) {
+                    AppUpdateStatus.AVAILABLE, AppUpdateStatus.READY -> {
+                        appendLog("info", "检测到 Cervine Kitchen 新版本 v${finalState.latestVersion}")
+                        if (manual) {
+                            emitToast("发现新版本 v${finalState.latestVersion}")
+                        }
+                    }
+                    AppUpdateStatus.UP_TO_DATE -> {
+                        if (manual) {
+                            emitToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                        }
+                    }
+                    else -> Unit
+                }
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = if (manual) AppUpdateStatus.ERROR else AppUpdateStatus.IDLE,
+                            error = if (manual) msg else null,
+                        ),
+                    )
+                }
+                if (manual) {
+                    appendLog("warn", "检查更新失败: $msg")
+                    emitToast("检查更新失败: $msg")
+                }
+            }
+        }
+    }
+
+    override fun downloadAppUpdate() {
+        val current = _uiState.value.appUpdate
+        if (current.status == AppUpdateStatus.DOWNLOADING || current.status == AppUpdateStatus.VERIFYING) {
+            return
+        }
+        val url = current.downloadUrl
+        val fileName = current.fileName
+        val sha256 = current.sha256
+        val sizeBytes = current.sizeBytes
+        if (url.isNullOrBlank() || fileName.isNullOrBlank() || sha256.isNullOrBlank() || sizeBytes <= 0L) {
+            emitToast("请先检查更新")
+            return
+        }
+        updateDownloadCanceled.set(false)
+        updateDownloadJob?.cancel()
+        updateDownloadJob = scope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        status = AppUpdateStatus.DOWNLOADING,
+                        downloadedBytes = 0L,
+                        progressPct = 0,
+                        downloadedApkPath = null,
+                        promptDismissed = false,
+                        error = null,
+                    ),
+                )
+            }
+            try {
+                val apkFile = KitchenUpdateManager.downloadAndVerifyApk(
+                    downloadUrl = url,
+                    fileName = fileName,
+                    expectedSizeBytes = sizeBytes,
+                    expectedSha256 = sha256,
+                    cacheDir = appContext.cacheDir,
+                    isCanceled = { updateDownloadCanceled.get() },
+                    onProgress = { dl, total ->
+                        val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    status = AppUpdateStatus.DOWNLOADING,
+                                    downloadedBytes = dl,
+                                    progressPct = pct,
+                                ),
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    status = AppUpdateStatus.VERIFYING,
+                                    progressPct = 100,
+                                ),
+                            )
+                        }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.READY,
+                            downloadedBytes = sizeBytes,
+                            progressPct = 100,
+                            downloadedApkPath = apkFile.absolutePath,
+                            error = null,
+                        ),
+                    )
+                }
+                appendLog("info", "更新包校验通过: ${apkFile.name}")
+                emitToast("安装包已通过 SHA-256 校验，点击立即安装")
+            } catch (_: KitchenUpdateManager.UpdateCanceledException) {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.AVAILABLE,
+                            downloadedBytes = 0L,
+                            progressPct = 0,
+                            downloadedApkPath = null,
+                            error = null,
+                        ),
+                    )
+                }
+                emitToast("已取消更新下载")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            status = AppUpdateStatus.ERROR,
+                            downloadedApkPath = null,
+                            error = msg,
+                        ),
+                    )
+                }
+                appendLog("error", "更新下载失败: $msg")
+                emitToast("更新下载失败: $msg")
+            }
+        }
+    }
+
+    override fun cancelAppUpdateDownload() {
+        updateDownloadCanceled.set(true)
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    override fun dismissAppUpdatePrompt(skipVersion: Boolean) {
+        val ver = _uiState.value.appUpdate.latestVersion
+        if (skipVersion && !ver.isNullOrBlank()) {
+            prefs.saveSkippedUpdateVersion(ver)
+        }
+        _uiState.update {
+            it.copy(appUpdate = it.appUpdate.copy(promptDismissed = true))
+        }
+    }
+
     private fun formatError(t: Throwable): String {
         val raw = t.message?.trim()
         return if (!raw.isNullOrEmpty()) raw else t::class.java.simpleName
@@ -1308,6 +1509,7 @@ class KitchenRepository(
     companion object {
         private const val MAX_LOG_ENTRIES = 600
         private const val PROGRESS_THROTTLE_MS = 120L
+        private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val WIDGET_SYNC_THROTTLE_MS = 500L
     }
 }

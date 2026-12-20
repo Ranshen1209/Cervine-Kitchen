@@ -39,14 +39,57 @@ export interface OkResponse {
   ok: boolean;
 }
 
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'applying'
+  | 'error'
+  | 'unsupported';
+
+export interface UpdateState {
+  status: UpdateStatus;
+  currentVersion: string;
+  toolId: string;
+  latestVersion: string | null;
+  versionCode: number | null;
+  fileName: string | null;
+  downloadUrl: string | null;
+  sha256: string | null;
+  sizeBytes: number | null;
+  releaseNotes: string | null;
+  publishedAtUtc: string | null;
+  minSupportedVersion: string | null;
+  mandatory: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+  progressPercent: number | null;
+  downloadedPath: string | null;
+  lastCheckedAt: string | null;
+  error: string | null;
+  canSelfRestart: boolean;
+}
+
+export interface ApplyUpdateResponse {
+  ok: boolean;
+  action: string;
+  message: string;
+  path?: string | null;
+}
+
 /* 2. Settings & toolchain */
 
-export type ProjectStructure = 'single' | 'split';
+export type ProjectStructure = 'layered' | 'single' | 'split';
 
 export interface Settings {
   workRoot: string;
   projectStructure: ProjectStructure;
   autoUnpack: boolean;
+  keepImportedArchive: boolean;
   selinuxPatch: boolean;
   threads: number;
   externalToolsDir: string;
@@ -70,7 +113,11 @@ export interface ToolchainsResponse {
 export interface ProjectSummary {
   name: string;
   path: string;
+  sourcePath?: string;
+  imagesPath?: string;
+  unpackedPath?: string;
   outputPath: string;
+  distPath?: string;
   partitionCount: number;
   unpackedCount: number;
   totalBytes: number;
@@ -137,12 +184,17 @@ export interface PartitionEntry {
   hasFileContexts: boolean;
   fsTypeHint: string | null;
   inOutput: boolean;
+  stage?: string;
 }
 
 export interface WorkspaceSummary {
   project: string;
   workPath: string;
+  sourcePath?: string;
+  imagesPath?: string;
+  unpackedPath?: string;
   outputPath: string;
+  distPath?: string;
   totalBytes: number;
   fileCount: number;
   dirCount: number;
@@ -162,6 +214,7 @@ export interface KeyValueRow {
 export interface PartitionEntryQuery {
   inOutput?: boolean;
   exact?: boolean;
+  stage?: string;
 }
 
 export interface PartitionDetails {
@@ -180,6 +233,7 @@ export interface JobHandle {
 export interface ImportRequest {
   sourcePath: string;
   autoUnpack?: boolean;
+  keepSourceArchive?: boolean;
 }
 
 export type UnpackSourceKind = 'auto' | 'payload' | 'super' | 'update_app';
@@ -250,6 +304,7 @@ export interface PackZipRequest {
   hybridMode: boolean;
   deviceCode?: string;
   zstdThresholdMb?: number;
+  images?: string[];
 }
 
 export interface PatchMetadataRequest {

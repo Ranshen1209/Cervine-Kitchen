@@ -241,7 +241,7 @@ class MiuixRuntimeContractTest {
     @Test
     fun workspacePartitionKeyIncludesLocationKindAndExactFileName() {
         val workspace = File(resolveAppMainDir("java"), "dev/cervine/kitchen/ui/screens/WorkspaceTabScreen.kt")
-        val key = """key = { entry -> "${'$'}{entry.inOutput}:${'$'}{entry.kind}:${'$'}{entry.fileName}" }"""
+        val key = """key = { entry -> "${'$'}{entry.resolvedStage}:${'$'}{entry.inOutput}:${'$'}{entry.kind}:${'$'}{entry.fileName}" }"""
         assertTrue(workspace.readText().contains(key))
     }
 
@@ -314,6 +314,18 @@ class MiuixRuntimeContractTest {
         assertTrue(
             "DampedDragAnimation.glideToValue must not invoke press() or release()",
             !gestureSrc.substringAfter("fun glideToValue(").substringBefore("private fun updateVelocity").contains("press()"),
+        )
+        assertTrue(
+            "LiquidBottomTabs must reuse barBackdrop + tabsBackdrop without a redundant tabs_lens_backing full-screen blur pass",
+            !tabsSrc.contains("tabs_lens_backing") && tabsSrc.contains("rememberCombinedBackdrop(barBackdrop, tabsBackdrop)"),
+        )
+        assertTrue(
+            "DampedDragAnimation must track drag target synchronously via VSync loop without per-touch coroutine churn",
+            gestureSrc.contains("private var desiredTargetValue") && gestureSrc.contains("withFrameNanos"),
+        )
+        assertTrue(
+            "InteractiveHighlight must cache ShaderBrush instead of allocating per frame",
+            gestureSrc.contains("cachedShaderBrush") && !gestureSrc.contains("drawRect(ShaderBrush("),
         )
     }
 

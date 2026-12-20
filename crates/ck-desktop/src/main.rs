@@ -6,7 +6,9 @@
 )]
 
 use anyhow::{Context, Result};
-use ck_desktop::{build_router, resolve_static_dir, AppState, DesktopShell, ServerOptions};
+use ck_desktop::{
+    build_router, cleanup_old_binaries, resolve_static_dir, AppState, DesktopShell, ServerOptions,
+};
 use ck_engine::{KitchenEngine, SettingsPatch};
 use clap::Parser;
 use std::net::SocketAddr;
@@ -339,6 +341,7 @@ fn main() -> Result<()> {
     attach_parent_console_if_cli();
 
     init_tracing();
+    cleanup_old_binaries();
     let cli = Cli::parse();
 
     let static_dir = resolve_static_dir(cli.static_dir.as_deref());

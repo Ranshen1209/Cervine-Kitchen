@@ -62,6 +62,7 @@ function makeSettings(over: Partial<Settings> = {}): Settings {
     workRoot: '/work',
     projectStructure: 'single',
     autoUnpack: false,
+    keepImportedArchive: false,
     selinuxPatch: true,
     threads: 4,
     externalToolsDir: '',
@@ -272,6 +273,17 @@ describe('packaging view: split-mode unique keys and single-mode ZIP preview', (
     const splitZipText = view.root.querySelector('.ck-zip-stats')?.textContent ?? '';
     expect(splitZipText).toContain('1 个');
     expect(splitZipText).toContain('4.00 MiB');
+
+    // Layered mode: prefers output/ over images/, auto-skips logical system/vendor when super.img exists
+    const layeredParts: PartitionEntry[] = [
+      makePart({ name: 'payload', fileName: 'payload.bin', kind: 'payload', format: 'payload', stage: 'source', sizeBytes: 50 * MiB }),
+      makePart({ name: 'boot', fileName: 'boot.img', kind: 'image', format: 'boot', stage: 'images', sizeBytes: 2 * MiB }),
+      makePart({ name: 'boot', fileName: 'boot.img', kind: 'image', format: 'boot', stage: 'output', inOutput: true, sizeBytes: 3 * MiB }),
+      makePart({ name: 'system', fileName: 'system.img', kind: 'image', format: 'erofs', stage: 'images', sizeBytes: 10 * MiB }),
+      makePart({ name: 'super', fileName: 'super.img', kind: 'super', format: 'super', stage: 'output', inOutput: true, sizeBytes: 20 * MiB }),
+    ];
+    const previewLayered = selectZipPreviewEntries(layeredParts, 'layered', 'demo');
+    expect(previewLayered.map(partitionEntryKey)).toEqual(['out/boot.img', 'out/super.img']);
   });
 });
 

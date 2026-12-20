@@ -29,7 +29,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
+import dev.cervine.kitchen.BuildConfig
+import dev.cervine.kitchen.data.AppUpdateState
+import dev.cervine.kitchen.data.AppUpdateStatus
 import dev.cervine.kitchen.data.KitchenActions
 import dev.cervine.kitchen.data.KitchenSettingsPatch
 import dev.cervine.kitchen.data.KitchenUiState
@@ -44,6 +48,7 @@ import dev.cervine.kitchen.ui.components.KitchenIconButton
 import dev.cervine.kitchen.ui.components.KitchenIcons
 import dev.cervine.kitchen.ui.components.KitchenPill
 import dev.cervine.kitchen.ui.components.KitchenSectionTitle
+import dev.cervine.kitchen.ui.components.KitchenSegmentedBar
 import dev.cervine.kitchen.ui.components.KitchenSwitchRow
 import dev.cervine.kitchen.ui.components.formatBytes
 import dev.cervine.kitchen.ui.effects.KitchenInsetPanel
@@ -66,6 +71,7 @@ fun SettingsTabScreen(
     onPinWorkbenchWidget: () -> Unit,
     onAddImportTile: () -> Unit,
     onAddToolsTile: () -> Unit,
+    onInstallUpdateApk: (String) -> Unit,
 ) {
     val metrics = LocalKitchenMetrics.current
     val builtins = remember(state.toolchains) {
@@ -134,8 +140,14 @@ fun SettingsTabScreen(
                     onSelectThreadLimit = { limit ->
                         actions.setThreadLimit(limit)
                     },
+                    onSelectProjectStructure = { structure ->
+                        actions.updateEngineSettings(KitchenSettingsPatch(projectStructure = structure))
+                    },
                     onToggleAutoUnpack = { enabled ->
                         actions.updateEngineSettings(KitchenSettingsPatch(autoUnpack = enabled))
+                    },
+                    onToggleKeepArchive = { enabled ->
+                        actions.updateEngineSettings(KitchenSettingsPatch(keepImportedArchive = enabled))
                     },
                     onToggleSelinuxPatch = { enabled ->
                         actions.updateEngineSettings(KitchenSettingsPatch(selinuxPatch = enabled))
@@ -190,6 +202,19 @@ fun SettingsTabScreen(
                 BuiltinEnginesCard(
                     builtins = builtins,
                     columns = if (metrics.isExpanded) 3 else 2,
+                )
+            }
+
+            item(key = "update_section_title") {
+                KitchenSectionTitle(title = "应用更新")
+            }
+            item(key = "update_card") {
+                AppUpdateCard(
+                    update = state.appUpdate,
+                    onCheck = { actions.checkAppUpdate(manual = true) },
+                    onDownload = { actions.downloadAppUpdate() },
+                    onCancel = { actions.cancelAppUpdateDownload() },
+                    onInstall = { path -> onInstallUpdateApk(path) },
                 )
             }
 
@@ -258,12 +283,20 @@ private fun AppearanceCard(
     }
 }
 
+private val PROJECT_STRUCTURE_OPTIONS = listOf(
+    "layered" to "分层目录 (推荐)",
+    "split" to "分离目录",
+    "single" to "单目录",
+)
+
 @Composable
 private fun MobilePerformanceWorkspaceCard(
     state: KitchenUiState,
     autoThreadsPreferred: Boolean,
     onSelectThreadLimit: (Int) -> Unit,
+    onSelectProjectStructure: (String) -> Unit,
     onToggleAutoUnpack: (Boolean) -> Unit,
+    onToggleKeepArchive: (Boolean) -> Unit,
     onToggleSelinuxPatch: (Boolean) -> Unit,
     onCopyPath: (String) -> Unit,
     onClearTempCache: () -> Unit,
@@ -333,12 +366,44 @@ private fun MobilePerformanceWorkspaceCard(
 
         Spacer(Modifier.height(12.dp))
         KitchenHairline()
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            text = "项目目录结构",
+            color = c.text,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "分层模式隔离 source / images / unpacked / output / dist，避免打包误收源包",
+            color = c.textMuted,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        KitchenSegmentedBar(
+            options = PROJECT_STRUCTURE_OPTIONS,
+            selected = state.settings.projectStructure.ifBlank { "layered" },
+            onSelect = onSelectProjectStructure,
+        )
+
+        Spacer(Modifier.height(12.dp))
+        KitchenHairline()
 
         KitchenSwitchRow(
             title = "导入后自动解包",
             subtitle = "",
             checked = state.settings.autoUnpack,
             onCheckedChange = onToggleAutoUnpack,
+            grouped = true,
+        )
+        KitchenHairline()
+        KitchenSwitchRow(
+            title = "导入时保留原固件包",
+            subtitle = "默认流式解压不复制源包，开启后在 source/ 保留副本",
+            checked = state.settings.keepImportedArchive,
+            onCheckedChange = onToggleKeepArchive,
             grouped = true,
         )
         KitchenHairline()
@@ -657,6 +722,195 @@ private fun BuiltinEngineCell(
             lineHeight = 15.sp,
             fontFamily = FontFamily.Monospace,
         )
+    }
+}
+
+@Composable
+private fun AppUpdateCard(
+    update: AppUpdateState,
+    onCheck: () -> Unit,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onInstall: (String) -> Unit,
+) {
+    val c = LocalKitchenColors.current
+    val curVer = update.currentVersion.ifBlank { BuildConfig.VERSION_NAME }
+    val statusBadge: Pair<String, BadgeTone> = when (update.status) {
+        AppUpdateStatus.CHECKING -> "检查中" to BadgeTone.INFO
+        AppUpdateStatus.UP_TO_DATE -> "已是最新" to BadgeTone.SUCCESS
+        AppUpdateStatus.AVAILABLE -> "发现 v${update.latestVersion.orEmpty()}" to BadgeTone.ACCENT
+        AppUpdateStatus.DOWNLOADING -> "下载中 ${update.progressPct ?: 0}%" to BadgeTone.INFO
+        AppUpdateStatus.VERIFYING -> "校验 SHA-256" to BadgeTone.INFO
+        AppUpdateStatus.READY -> "已就绪" to BadgeTone.SUCCESS
+        AppUpdateStatus.ERROR -> "更新失败" to BadgeTone.DANGER
+        AppUpdateStatus.IDLE -> "v$curVer" to BadgeTone.NEUTRAL
+    }
+
+    KitchenGlassCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Cervine Kitchen 更新",
+                    color = c.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "当前版本 v$curVer (code ${BuildConfig.VERSION_CODE})",
+                    color = c.textMuted,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            KitchenPill(text = statusBadge.first, tone = statusBadge.second, mono = update.status == AppUpdateStatus.IDLE)
+        }
+
+        if (!update.latestVersion.isNullOrBlank() &&
+            update.status in setOf(
+                AppUpdateStatus.AVAILABLE,
+                AppUpdateStatus.DOWNLOADING,
+                AppUpdateStatus.VERIFYING,
+                AppUpdateStatus.READY,
+                AppUpdateStatus.ERROR,
+            )
+        ) {
+            Spacer(Modifier.height(10.dp))
+            KitchenInsetPanel(contentPadding = PaddingValues(11.dp)) {
+                Text(
+                    text = "最新版本 v${update.latestVersion} (${formatBytes(update.sizeBytes)})",
+                    color = c.text,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (!update.releaseNotes.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = update.releaseNotes,
+                        color = c.textSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                }
+                if (!update.sha256.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "SHA-256: ${update.sha256.take(16)}...",
+                        color = c.textMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        if (update.status == AppUpdateStatus.DOWNLOADING || update.status == AppUpdateStatus.VERIFYING) {
+            Spacer(Modifier.height(10.dp))
+            val frac = ((update.progressPct ?: 0) / 100f).coerceIn(0f, 1f)
+            val barShape = Capsule()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(barShape)
+                    .background(c.track, barShape),
+            ) {
+                if (frac > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
+                            .fillMaxHeight()
+                            .background(c.cta, barShape),
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (update.status == AppUpdateStatus.VERIFYING) {
+                    "下载完成，正在核验 SHA-256 完整性..."
+                } else {
+                    "${formatBytes(update.downloadedBytes)} / ${formatBytes(update.sizeBytes)}"
+                },
+                color = c.textMuted,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+
+        if (update.status == AppUpdateStatus.ERROR && !update.error.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = update.error,
+                color = c.dangerText,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            KitchenButton(
+                text = if (update.status == AppUpdateStatus.CHECKING) "检查中..." else "检查更新",
+                icon = KitchenIcons.Refresh,
+                style = ButtonStyle.SECONDARY,
+                compact = true,
+                enabled = update.status !in setOf(
+                    AppUpdateStatus.CHECKING,
+                    AppUpdateStatus.DOWNLOADING,
+                    AppUpdateStatus.VERIFYING,
+                ),
+                modifier = Modifier.weight(1f),
+                onClick = onCheck,
+            )
+            when (update.status) {
+                AppUpdateStatus.AVAILABLE, AppUpdateStatus.ERROR -> {
+                    if (!update.downloadUrl.isNullOrBlank()) {
+                        KitchenButton(
+                            text = "下载更新",
+                            icon = KitchenIcons.Import,
+                            style = ButtonStyle.PRIMARY,
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDownload,
+                        )
+                    }
+                }
+                AppUpdateStatus.DOWNLOADING -> {
+                    KitchenButton(
+                        text = "取消下载",
+                        icon = KitchenIcons.Close,
+                        style = ButtonStyle.DANGER,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = onCancel,
+                    )
+                }
+                AppUpdateStatus.READY -> {
+                    val apkPath = update.downloadedApkPath
+                    if (!apkPath.isNullOrBlank()) {
+                        KitchenButton(
+                            text = "立即安装",
+                            icon = KitchenIcons.Check,
+                            style = ButtonStyle.PRIMARY,
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onInstall(apkPath) },
+                        )
+                    }
+                }
+                else -> Unit
+            }
+        }
     }
 }
 

@@ -2,6 +2,7 @@ import { formatBytes, GiB } from '../core/format';
 import {
   DYNAMIC_PARTITION_NAMES,
   isSuperCandidate,
+  isZipCandidate,
   partitionEntryKey,
   partitionPrimaryAction,
   selectZipPreviewEntries,
@@ -37,14 +38,17 @@ interface Checklist {
     keyOf: (p: PartitionEntry) => string,
     preset?: (p: PartitionEntry) => boolean,
     labelOf?: (p: PartitionEntry) => string,
+    forcePreset?: boolean,
   ): void;
   clear(): void;
   onChange(fn: () => void): void;
+  onUserInteract(fn: () => void): void;
 }
 
 function createChecklist(label: string, emptyText: string): Checklist {
   const selected = new Set<string>();
   const listeners: (() => void)[] = [];
+  const interactListeners: (() => void)[] = [];
   const list = h('div', { class: 'ck-checklist', attrs: { role: 'group', 'aria-label': label } });
   const count = h('span', { class: 'ck-checklist-count tabular-nums' });
   let current: {
@@ -56,11 +60,15 @@ function createChecklist(label: string, emptyText: string): Checklist {
     setText(count, `已选 ${selected.size} / ${current.items.length}`);
     for (const fn of listeners) fn();
   };
+  const emitInteract = (): void => {
+    for (const fn of interactListeners) fn();
+  };
   const allBtn = button({
     label: '全选',
     size: 'sm',
     variant: 'ghost',
     onClick: () => {
+      emitInteract();
       for (const p of current.items) selected.add(current.keyOf(p));
       draw();
     },
@@ -70,6 +78,7 @@ function createChecklist(label: string, emptyText: string): Checklist {
     size: 'sm',
     variant: 'ghost',
     onClick: () => {
+      emitInteract();
       selected.clear();
       draw();
     },
@@ -91,6 +100,7 @@ function createChecklist(label: string, emptyText: string): Checklist {
             label: key,
             checked: selected.has(key),
             onChange: (v) => {
+              emitInteract();
               if (v) selected.add(key);
               else selected.delete(key);
               item.classList.toggle('is-checked', v);
@@ -116,12 +126,15 @@ function createChecklist(label: string, emptyText: string): Checklist {
   return {
     root,
     selected,
-    render(items, keyOf, preset, labelOf) {
+    render(items, keyOf, preset, labelOf, forcePreset = false) {
       const keys = new Set(items.map(keyOf));
       const first = current.items.length === 0;
       current = { items, keyOf, labelOf: labelOf ?? keyOf };
       for (const k of [...selected]) if (!keys.has(k)) selected.delete(k);
-      if (first && preset) for (const p of items) if (preset(p)) selected.add(keyOf(p));
+      if ((first || forcePreset) && preset) {
+        if (forcePreset) selected.clear();
+        for (const p of items) if (preset(p)) selected.add(keyOf(p));
+      }
       draw();
     },
     clear() {
@@ -131,11 +144,15 @@ function createChecklist(label: string, emptyText: string): Checklist {
     onChange(fn) {
       listeners.push(fn);
     },
+    onUserInteract(fn) {
+      interactListeners.push(fn);
+    },
   };
 }
 
-function makeChecklistLabel(items: readonly PartitionEntry[], mode: 'super' | 'convert'): (p: PartitionEntry) => string {
-  const hasOutput = items.some((p) => p.inOutput);
+function makeChecklistLabel(items: readonly PartitionEntry[], mode: 'super' | 'convert' | 'zip'): (p: PartitionEntry) => string {
+  const stages = new Set(items.map((p) => p.stage ?? (p.inOutput ? 'output' : 'work')));
+  const multiStage = stages.size > 1 || items.some((p) => p.inOutput);
   const counts = new Map<string, number>();
   for (const p of items) {
     const base = mode === 'super' ? p.name : p.fileName || p.name;
@@ -143,7 +160,7 @@ function makeChecklistLabel(items: readonly PartitionEntry[], mode: 'super' | 'c
   }
   return (p) => {
     const base = mode === 'super' ? p.name : p.fileName || p.name;
-    if (hasOutput || (counts.get(base) ?? 0) > 1) return partitionEntryKey(p);
+    if (multiStage || (counts.get(base) ?? 0) > 1) return partitionEntryKey(p);
     return base;
   };
 }
@@ -374,14 +391,19 @@ export function createPackagingView(ctx: ViewContext): View {
   );
 
   /* ============================================================== Zip */
+  const zipList = createChecklist('待封装镜像（可自由勾选）', '暂无可封装的分区镜像');
+  let zipUserTouched = false;
+  zipList.onUserInteract(() => {
+    zipUserTouched = true;
+  });
   const outPath = pathControl({
     ariaLabel: '输出路径',
-    placeholder: '留空则输出到项目输出目录',
+    placeholder: '留空则输出到项目 dist/ 目录',
     pick: () =>
       app.pickOne({
         kind: 'save',
         title: '保存卡刷包',
-        defaultName: `${store.get().activeProject ?? 'rom'}.zip`,
+        defaultName: `${store.get().activeProject ?? 'rom'}_rom.zip`,
         filters: [{ name: 'ZIP 卡刷包', extensions: ['zip'] }],
       }),
   });
@@ -399,22 +421,35 @@ export function createPackagingView(ctx: ViewContext): View {
   });
   thresholdField.hidden = true;
   const zipStats = h('div', { class: 'cv-kv-grid ck-zip-stats' });
+  function selectedZipEntries(): PartitionEntry[] {
+    const { partitions, activeProject } = store.get();
+    return partitions.filter((p) => isZipCandidate(p, activeProject) && zipList.selected.has(partitionEntryKey(p)));
+  }
   function syncZipStats(): void {
     const { partitions, settings, activeProject } = store.get();
     const structure = settings?.projectStructure ?? (partitions.some((p) => p.inOutput) ? 'split' : 'single');
-    const outputs = selectZipPreviewEntries(partitions, structure, activeProject);
-    const total = outputs.reduce((s, p) => s + p.sizeBytes, 0);
+    const chosen = zipList.selected.size > 0 ? selectedZipEntries() : selectZipPreviewEntries(partitions, structure, activeProject);
+    const total = chosen.reduce((s, p) => s + p.sizeBytes, 0);
     const code = deviceCode.value.trim();
+    const label = zipUserTouched
+      ? '已勾选镜像'
+      : structure === 'layered'
+        ? '自动封装镜像'
+        : structure === 'split'
+          ? '输出目录分区'
+          : '工作区待封装文件';
     setChildren(
       zipStats,
-      kvCell(structure === 'split' ? '输出目录分区' : '工作区待封装文件', `${outputs.length} 个`),
+      kvCell(label, `${chosen.length} 个`),
       kvCell('镜像合计', formatBytes(total)),
       kvCell('包类型', hybrid.get() ? '混合包（卡刷与线刷）' : 'Recovery 卡刷包'),
       kvCell('机型校验', code || '跳过校验', { mono: !!code, muted: !code }),
     );
+    zipBtn.disabled = chosen.length === 0;
   }
   deviceCode.addEventListener('input', syncZipStats);
   const zipBtn = button({ icon: 'archive', label: '封装卡刷包', variant: 'primary', onClick: () => void withBusy(zipBtn, submitZip) });
+  zipList.onChange(syncZipStats);
 
   async function submitZip(): Promise<void> {
     const project = app.requireProject();
@@ -424,6 +459,11 @@ export function createPackagingView(ctx: ViewContext): View {
       app.toast('Zstd 阈值必须是非负数', 'warning');
       return;
     }
+    const images = selectedZipEntries().map(partitionEntryKey);
+    if (zipUserTouched && images.length === 0) {
+      app.toast('请至少勾选一个要封装的镜像', 'warning');
+      return;
+    }
     const code = deviceCode.value.trim();
     await app.submitJob('封装 ROM 卡刷包', () =>
       app.api.packZip(project, {
@@ -431,6 +471,7 @@ export function createPackagingView(ctx: ViewContext): View {
         hybridMode: hybrid.get(),
         deviceCode: code || undefined,
         zstdThresholdMb: hybrid.get() ? Math.round(threshold) : undefined,
+        images: images.length > 0 ? images : undefined,
       }),
     );
   }
@@ -438,13 +479,14 @@ export function createPackagingView(ctx: ViewContext): View {
   const zipCard = h(
     'section',
     { class: 'cv-card cv-card-pad ck-pack-card', attrs: { 'aria-label': 'ROM 卡刷包与混合包封装' } },
-    cardHead({ icon: 'archive', title: 'ROM 卡刷包 / 混合包封装', sub: '将输出目录中的分区封装为可刷写的 ZIP' }),
+    cardHead({ icon: 'archive', title: 'ROM 卡刷包 / 混合包封装', sub: '默认自动避开 payload.bin 与已解包目录，若含 super.img 自动跳过动态逻辑分区' }),
+    zipList.root,
     field('输出路径', outPath.root),
     field('设备代号', deviceCode, { hint: '写入 updater-script 的机型校验，留空则跳过校验' }),
     hybrid.root,
     thresholdField,
     h('div', { class: 'ck-zip-preview' }, h('span', { class: 'cv-field-label', text: '封装预览' }), zipStats),
-    h('footer', { class: 'ck-card-foot' }, h('span', { class: 'ck-card-foot-text', text: '产物将写入项目输出目录或指定路径' }), zipBtn),
+    h('footer', { class: 'ck-card-foot' }, h('span', { class: 'ck-card-foot-text', text: '产物将写入项目 dist/ 目录或指定路径' }), zipBtn),
   );
 
   const noProject = h('div', { class: 'cv-card cv-card-pad ck-pack-empty' });
@@ -480,6 +522,16 @@ export function createPackagingView(ctx: ViewContext): View {
     const convertItems = partitions.filter((p) => partitionPrimaryAction(p) === 'unpack' && p.kind === 'image');
     convertList.render(convertItems, partitionEntryKey, undefined, makeChecklistLabel(convertItems, 'convert'));
     convertBtn.disabled = convertList.selected.size === 0;
+    const structure = store.get().settings?.projectStructure ?? (partitions.some((p) => p.inOutput) ? 'split' : 'single');
+    const zipCandidates = partitions.filter((p) => isZipCandidate(p, activeProject));
+    const defaultZipKeys = new Set(selectZipPreviewEntries(partitions, structure, activeProject).map(partitionEntryKey));
+    zipList.render(
+      zipCandidates,
+      partitionEntryKey,
+      (p) => defaultZipKeys.has(partitionEntryKey(p)),
+      makeChecklistLabel(zipCandidates, 'zip'),
+      !zipUserTouched,
+    );
     if (!deviceCode.value && summary?.device.device) setInputValue(deviceCode, summary.device.device);
     syncSuperSize();
     syncZipStats();
@@ -488,12 +540,17 @@ export function createPackagingView(ctx: ViewContext): View {
   store.select((s) => s.activeProject, () => {
     superList.clear();
     convertList.clear();
+    zipList.clear();
+    zipUserTouched = false;
     setInputValue(deviceCode, '');
     render();
   });
   store.select((s) => s.partitions, render);
   store.select((s) => s.summary, render);
-  store.select((s) => s.settings, syncZipStats);
+  store.select((s) => s.settings, () => {
+    zipUserTouched = false;
+    render();
+  });
   store.select((s) => s.backend, render);
   render();
 

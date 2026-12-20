@@ -80,6 +80,18 @@ class KitchenPrefs(context: Context) {
             .apply()
     }
 
+    fun loadLastUpdateCheckMs(): Long = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+
+    fun saveLastUpdateCheckMs(ms: Long) {
+        prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, ms).apply()
+    }
+
+    fun loadSkippedUpdateVersion(): String = prefs.getString(KEY_SKIPPED_UPDATE_VERSION, "").orEmpty()
+
+    fun saveSkippedUpdateVersion(version: String) {
+        prefs.edit().putString(KEY_SKIPPED_UPDATE_VERSION, version).apply()
+    }
+
     companion object {
         const val PREFS_NAME = "cervine_kitchen_prefs"
         private const val KEY_THEME_ID = "appearance_theme_id"
@@ -93,6 +105,8 @@ class KitchenPrefs(context: Context) {
         private const val KEY_SNAP_OUTPUT_COUNT = "widget_snap_output_count"
         private const val KEY_SNAP_AVAILABLE_BYTES = "widget_snap_available_bytes"
         private const val KEY_SNAP_USED_BYTES = "widget_snap_used_bytes"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "app_update_last_check_ms"
+        private const val KEY_SKIPPED_UPDATE_VERSION = "app_update_skipped_version"
         const val MAX_THREAD_CAP = 16
 
         fun recommendedAutoThreads(

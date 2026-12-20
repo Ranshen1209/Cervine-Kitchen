@@ -23,14 +23,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -40,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -62,6 +65,7 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
 import dev.cervine.kitchen.ui.effects.kitchenClippedBorder
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
@@ -112,12 +116,13 @@ fun RowScope.LiquidBottomTab(
 /**
  * Cervine Liquid Glass bottom tab bar powered by Kyant Backdrop 1.0.6 and Shapes 1.2.0.
  *
- * Flicker-free architecture:
+ * Single-pass 120Hz architecture:
  * - On tap transitions and at rest, the luminous clipped glass pill glides smoothly via
  *   [DampedDragAnimation.glideToValue] with zero press/lens swap and zero border flash.
- * - While actively pressing or dragging the active pill on API 33+, the optical refraction lens
- *   mounts seamlessly at alpha 0 and crossfades smoothly with pressProgress while keeping the
- *   drag gesture overlay persistently mounted.
+ * - While actively pressing or dragging the active pill on API 33+, the outer frosted bar
+ *   and single active-tab row are each recorded once into reusable [GraphicsLayer]s and
+ *   composited into the optical refraction lens, eliminating redundant full-screen backdrop
+ *   replays, secondary Gaussian blurs, and duplicate tab-row compositions.
  */
 @Composable
 fun LiquidBottomTabs(
@@ -135,7 +140,6 @@ fun LiquidBottomTabs(
     val pillHeight = barHeight - 8f.dp
     val edgeHighlight = if (isLightTheme) Color(0xB3FFFFFF) else Color(0x28FFFFFF)
     val supportsLens = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val tabsBackdrop = rememberLayerBackdrop()
 
     BoxWithConstraints(
         modifier = modifier,
@@ -149,14 +153,8 @@ fun LiquidBottomTabs(
         }
 
         val offsetAnimation = remember { Animatable(0f) }
-        val panelOffset by remember(density, safeMaxWidth) {
-            derivedStateOf {
-                val fraction = (offsetAnimation.value / safeMaxWidth).fastCoerceIn(-1f, 1f)
-                with(density) {
-                    4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
-                }
-            }
-        }
+        var dragOffsetAccum by remember { mutableFloatStateOf(0f) }
+        var offsetSettleJob by remember { mutableStateOf<Job?>(null) }
 
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
@@ -168,6 +166,18 @@ fun LiquidBottomTabs(
         val currentTabsCount by rememberUpdatedState(safeTabsCount)
         val isDragActive = remember { mutableStateOf(false) }
 
+        val panelOffset by remember(density, safeMaxWidth) {
+            derivedStateOf {
+                val raw = if (isDragActive.value) dragOffsetAccum else offsetAnimation.value
+                val fraction = (raw / safeMaxWidth).fastCoerceIn(-1f, 1f)
+                with(density) {
+                    4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
+                }
+            }
+        }
+
+        val highlightHolder = remember { arrayOfNulls<InteractiveHighlight>(1) }
+
         val dampedDragAnimation = remember(animationScope, safeTabsCount) {
             DampedDragAnimation(
                 animationScope = animationScope,
@@ -176,16 +186,26 @@ fun LiquidBottomTabs(
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
                 pressedScale = 76f / 56f,
-                onDragStarted = { isDragActive.value = true },
+                onDragStarted = {
+                    offsetSettleJob?.cancel()
+                    offsetSettleJob = null
+                    dragOffsetAccum = offsetAnimation.value
+                    isDragActive.value = true
+                    highlightHolder[0]?.setPressed(true)
+                },
                 onDragStopped = {
+                    val startOffset = dragOffsetAccum
                     isDragActive.value = false
+                    highlightHolder[0]?.setPressed(false)
                     val count = currentTabsCount
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, count - 1)
                     glideToValue(targetIndex.toFloat())
                     if (targetIndex != currentSelectedIndex) {
                         currentOnTabSelected(targetIndex)
                     }
-                    animationScope.launch {
+                    offsetSettleJob?.cancel()
+                    offsetSettleJob = animationScope.launch {
+                        offsetAnimation.snapTo(startOffset)
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
                 },
@@ -196,9 +216,7 @@ fun LiquidBottomTabs(
                         (targetValue + dragAmount.x / width * if (currentIsLtr) 1f else -1f)
                             .fastCoerceIn(0f, maxIdx),
                     )
-                    animationScope.launch {
-                        offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
-                    }
+                    dragOffsetAccum += dragAmount.x
                 },
             )
         }
@@ -209,7 +227,7 @@ fun LiquidBottomTabs(
             }
         }
 
-        val interactiveHighlight = remember(animationScope) {
+        val interactiveHighlight = remember(animationScope, dampedDragAnimation) {
             InteractiveHighlight(
                 animationScope = animationScope,
                 position = { size, _ ->
@@ -227,6 +245,7 @@ fun LiquidBottomTabs(
                 },
             )
         }
+        highlightHolder[0] = interactiveHighlight
 
         val showOpticalLens by remember(dampedDragAnimation, offsetAnimation, supportsLens) {
             derivedStateOf {
@@ -238,7 +257,20 @@ fun LiquidBottomTabs(
                     )
             }
         }
-        val combinedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
+
+        val barGlassLayer = rememberGraphicsLayer()
+        val tabsLayer = rememberGraphicsLayer()
+        val barBackdrop = rememberLayerBackdrop {
+            if (showOpticalLens) {
+                drawLayer(barGlassLayer)
+            }
+        }
+        val tabsBackdrop = rememberLayerBackdrop {
+            if (showOpticalLens) {
+                drawLayer(tabsLayer)
+            }
+        }
+        val combinedBackdrop = rememberCombinedBackdrop(barBackdrop, tabsBackdrop)
 
         val idlePillFill = if (isLightTheme) {
             Color.White.copy(alpha = 0.80f)
@@ -256,10 +288,31 @@ fun LiquidBottomTabs(
             accentColor.copy(alpha = 0.46f)
         }
 
-        // Layer 1: Outer frosted liquid glass capsule housing unselected tabs
+        // Layer 1a: Outer frosted liquid glass capsule surface (single backdrop blur pass, exported to barBackdrop when lens active)
         Box(
             Modifier
-                .graphicsLayer { translationX = panelOffset }
+                .height(barHeight)
+                .fillMaxWidth()
+                .layerBackdrop(barBackdrop)
+                .drawWithContent {
+                    if (showOpticalLens) {
+                        barGlassLayer.record { this@drawWithContent.drawContent() }
+                        drawLayer(barGlassLayer)
+                    } else {
+                        drawContent()
+                    }
+                }
+                .graphicsLayer {
+                    translationX = panelOffset
+                    val widthPx = if (size.isSpecified) size.width else 0f
+                    val scale = resolveLiquidTabBarScale(
+                        widthPx = widthPx,
+                        pressProgress = dampedDragAnimation.pressProgress,
+                        expandPx = 14f.dp.toPx(),
+                    )
+                    scaleX = scale
+                    scaleY = scale
+                }
                 .kitchenSafeBackdrop(
                     backdrop = backdrop,
                     tag = "LiquidBottomTabs",
@@ -267,28 +320,35 @@ fun LiquidBottomTabs(
                     shape = { LiquidPillCapsuleShape },
                     effects = {
                         colorControls(saturation = 1.2f)
-                        blur(16f.dp.toPx())
+                        blur(12f.dp.toPx())
                         if (supportsLens) {
-                            lens(22f.dp.toPx(), 22f.dp.toPx())
+                            lens(20f.dp.toPx(), 20f.dp.toPx())
                         }
-                    },
-                    layerBlock = {
-                        val widthPx = if (size.isSpecified) size.width else 0f
-                        val scale = resolveLiquidTabBarScale(
-                            widthPx = widthPx,
-                            pressProgress = dampedDragAnimation.pressProgress,
-                            expandPx = 14f.dp.toPx(),
-                        )
-                        scaleX = scale
-                        scaleY = scale
                     },
                     onDrawSurface = { drawRect(containerColor) },
                 )
                 .clip(LiquidPillCapsuleShape)
-                .kitchenClippedBorder(0.6.dp, edgeHighlight, LiquidPillCapsuleShape)
-                .then(interactiveHighlight.modifier)
+                .kitchenClippedBorder(0.6.dp, edgeHighlight, LiquidPillCapsuleShape),
+        )
+
+        // Layer 1b: Interactive highlight glow + unselected tabs row punched around the active pill slot
+        Box(
+            Modifier
                 .height(barHeight)
                 .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = panelOffset
+                    val widthPx = if (size.isSpecified) size.width else 0f
+                    val scale = resolveLiquidTabBarScale(
+                        widthPx = widthPx,
+                        pressProgress = dampedDragAnimation.pressProgress,
+                        expandPx = 14f.dp.toPx(),
+                    )
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(LiquidPillCapsuleShape)
+                .then(interactiveHighlight.modifier)
                 .padding(4f.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -342,75 +402,59 @@ fun LiquidBottomTabs(
                 .fillMaxWidth(1f / safeTabsCount),
         )
 
-        // Layer 3: Vivid active tab layer clipped cleanly to the gliding pill slot
-        CompositionLocalProvider(LocalLiquidTabActiveLayer provides true) {
+        // Layer 3: Single active tab row (drawn clipped at rest, recorded once into tabsBackdrop during lens drag)
+        CompositionLocalProvider(
+            LocalLiquidBottomTabScale provides { lerp(1f, 1.14f, dampedDragAnimation.pressProgress) },
+            LocalLiquidTabActiveLayer provides true,
+        ) {
             Row(
                 Modifier
                     .clearAndSetSemantics {}
-                    .graphicsLayer {
-                        translationX = panelOffset
-                        alpha = (1f - ((dampedDragAnimation.pressProgress - 0.5f) * 2f).fastCoerceIn(0f, 1f))
-                    }
                     .height(pillHeight)
                     .fillMaxWidth()
-                    .padding(horizontal = 4f.dp)
+                    .layerBackdrop(tabsBackdrop)
                     .drawWithContent {
-                        val pillLeft = resolveLiquidPillOffsetX(
+                        val idleAlpha = (1f - ((dampedDragAnimation.pressProgress - 0.5f) * 2f).fastCoerceIn(0f, 1f))
+                        val padX = 4f.dp.toPx()
+                        val pillLeft = padX + resolveLiquidPillOffsetX(
                             tabValue = dampedDragAnimation.value,
                             tabWidth = tabWidth,
                             tabsCount = safeTabsCount,
                             isLtr = isLtr,
+                            panelOffset = panelOffset,
                         )
-                        clipRect(
-                            left = pillLeft,
-                            top = 0f,
-                            right = pillLeft + tabWidth,
-                            bottom = size.height,
-                        ) {
-                            this@drawWithContent.drawContent()
+                        if (showOpticalLens) {
+                            tabsLayer.record { this@drawWithContent.drawContent() }
+                            if (idleAlpha > 0.001f) {
+                                clipRect(
+                                    left = pillLeft,
+                                    top = 0f,
+                                    right = pillLeft + tabWidth,
+                                    bottom = size.height,
+                                ) {
+                                    drawLayer(tabsLayer)
+                                }
+                            }
+                        } else {
+                            clipRect(
+                                left = pillLeft,
+                                top = 0f,
+                                right = pillLeft + tabWidth,
+                                bottom = size.height,
+                            ) {
+                                this@drawWithContent.drawContent()
+                            }
                         }
-                    },
+                    }
+                    .graphicsLayer { translationX = panelOffset }
+                    .padding(horizontal = 4f.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 content = content,
             )
         }
 
-        // Layer 4: Interactive optical refraction lens (only during active press/drag on API 33+)
+        // Layer 4: Lightweight optical refraction lens pill sampling only pre-rendered barBackdrop + tabsBackdrop
         if (showOpticalLens) {
-            CompositionLocalProvider(
-                LocalLiquidBottomTabScale provides { lerp(1f, 1.18f, dampedDragAnimation.pressProgress) },
-                LocalLiquidTabActiveLayer provides true,
-            ) {
-                Row(
-                    Modifier
-                        .clearAndSetSemantics {}
-                        .alpha(0f)
-                        .layerBackdrop(tabsBackdrop)
-                        .graphicsLayer { translationX = panelOffset }
-                        .kitchenSafeBackdrop(
-                            backdrop = backdrop,
-                            tag = "LiquidBottomTabs",
-                            name = "tabs_lens_backing",
-                            shape = { LiquidPillCapsuleShape },
-                            effects = {
-                                val progress = dampedDragAnimation.pressProgress
-                                colorControls(saturation = 1.2f)
-                                blur(14f.dp.toPx())
-                                lens(22f.dp.toPx() * progress, 22f.dp.toPx() * progress)
-                            },
-                            highlight = { Highlight.Default.copy(alpha = dampedDragAnimation.pressProgress) },
-                            onDrawSurface = { drawRect(containerColor) },
-                        )
-                        .clip(LiquidPillCapsuleShape)
-                        .then(interactiveHighlight.modifier)
-                        .height(pillHeight)
-                        .fillMaxWidth()
-                        .padding(horizontal = 4f.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    content = content,
-                )
-            }
-
             Box(
                 Modifier
                     .padding(horizontal = 4f.dp)
@@ -429,14 +473,12 @@ fun LiquidBottomTabs(
                         name = "tabs_pill",
                         shape = { LiquidPillCapsuleShape },
                         effects = {
-                            val progress = dampedDragAnimation.pressProgress
-                            lens(10f.dp.toPx() * progress, 14f.dp.toPx() * progress, chromaticAberration = true)
+                            lens(10f.dp.toPx(), 14f.dp.toPx(), chromaticAberration = true)
                         },
                         highlight = { Highlight.Default.copy(alpha = dampedDragAnimation.pressProgress) },
                         shadow = { Shadow(alpha = dampedDragAnimation.pressProgress) },
                         innerShadow = {
-                            val progress = dampedDragAnimation.pressProgress
-                            InnerShadow(radius = 8f.dp * progress, alpha = progress)
+                            InnerShadow(radius = 8f.dp, alpha = dampedDragAnimation.pressProgress)
                         },
                         layerBlock = {
                             alpha = dampedDragAnimation.pressProgress.fastCoerceIn(0f, 1f)
@@ -457,7 +499,7 @@ fun LiquidBottomTabs(
             )
         }
 
-        // Layer 5: Persistent gesture hit-target over the active pill (never unmounted during drag)
+        // Layer 5: Persistent single-recognizer gesture hit-target over the active pill
         Box(
             Modifier
                 .padding(horizontal = 4f.dp)
@@ -470,7 +512,6 @@ fun LiquidBottomTabs(
                         panelOffset = panelOffset,
                     )
                 }
-                .then(interactiveHighlight.gestureModifier)
                 .then(dampedDragAnimation.modifier)
                 .height(pillHeight)
                 .fillMaxWidth(1f / safeTabsCount),

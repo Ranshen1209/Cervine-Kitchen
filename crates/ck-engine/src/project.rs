@@ -16,8 +16,33 @@ use walkdir::WalkDir;
 
 pub const APK_BACKUP_DIR: &str = ".apk-backup";
 pub const CONFIG_DIR_NAME: &str = "config";
+pub const SOURCE_DIR_NAME: &str = "source";
+pub const IMAGES_DIR_NAME: &str = "images";
+pub const UNPACKED_DIR_NAME: &str = "unpacked";
 pub const OUTPUT_DIR_NAME: &str = "output";
+pub const DIST_DIR_NAME: &str = "dist";
 pub const PARTS_INFO_FILE: &str = "parts_info.json";
+
+pub const STAGE_SOURCE: &str = "source";
+pub const STAGE_IMAGES: &str = "images";
+pub const STAGE_UNPACKED: &str = "unpacked";
+pub const STAGE_OUTPUT: &str = "output";
+pub const STAGE_WORK: &str = "work";
+
+pub fn is_reserved_project_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        CONFIG_DIR_NAME
+            | SOURCE_DIR_NAME
+            | IMAGES_DIR_NAME
+            | UNPACKED_DIR_NAME
+            | OUTPUT_DIR_NAME
+            | DIST_DIR_NAME
+            | APK_BACKUP_DIR
+            | "META-INF"
+            | "fastboot_scripts"
+    )
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,12 +104,41 @@ pub fn project_config_dir(settings: &KitchenSettings, project: &str) -> CkResult
     Ok(project_work_dir(settings, project)?.join(CONFIG_DIR_NAME))
 }
 
+pub fn project_source_dir(settings: &KitchenSettings, project: &str) -> CkResult<PathBuf> {
+    let work = project_work_dir(settings, project)?;
+    match settings.project_structure {
+        ProjectStructure::Layered => Ok(work.join(SOURCE_DIR_NAME)),
+        ProjectStructure::Split | ProjectStructure::Single => Ok(work),
+    }
+}
+
+pub fn project_images_dir(settings: &KitchenSettings, project: &str) -> CkResult<PathBuf> {
+    let work = project_work_dir(settings, project)?;
+    match settings.project_structure {
+        ProjectStructure::Layered => Ok(work.join(IMAGES_DIR_NAME)),
+        ProjectStructure::Split | ProjectStructure::Single => Ok(work),
+    }
+}
+
+pub fn project_unpacked_dir(settings: &KitchenSettings, project: &str) -> CkResult<PathBuf> {
+    let work = project_work_dir(settings, project)?;
+    match settings.project_structure {
+        ProjectStructure::Layered => Ok(work.join(UNPACKED_DIR_NAME)),
+        ProjectStructure::Split | ProjectStructure::Single => Ok(work),
+    }
+}
+
 pub fn project_output_dir(settings: &KitchenSettings, project: &str) -> CkResult<PathBuf> {
     let work = project_work_dir(settings, project)?;
     match settings.project_structure {
+        ProjectStructure::Layered | ProjectStructure::Split => Ok(work.join(OUTPUT_DIR_NAME)),
         ProjectStructure::Single => Ok(work),
-        ProjectStructure::Split => Ok(work.join(OUTPUT_DIR_NAME)),
     }
+}
+
+pub fn project_dist_dir(settings: &KitchenSettings, project: &str) -> CkResult<PathBuf> {
+    let work = project_work_dir(settings, project)?;
+    Ok(work.join(DIST_DIR_NAME))
 }
 
 pub fn load_parts_info(config_dir: &Path) -> PartsInfoMap {
@@ -112,7 +166,11 @@ fn dir_modified_rfc3339(path: &Path) -> String {
 
 fn summarize_project_dir(settings: &KitchenSettings, name: &str) -> CkResult<ProjectSummary> {
     let work = project_work_dir(settings, name)?;
+    let source = project_source_dir(settings, name)?;
+    let images = project_images_dir(settings, name)?;
+    let unpacked = project_unpacked_dir(settings, name)?;
     let out = project_output_dir(settings, name)?;
+    let dist = project_dist_dir(settings, name)?;
     let partitions = scan_partitions(settings, name)?;
     let partition_count = partitions.len();
     let unpacked_count = partitions.iter().filter(|p| p.kind == "directory").count();
@@ -120,7 +178,11 @@ fn summarize_project_dir(settings: &KitchenSettings, name: &str) -> CkResult<Pro
     Ok(ProjectSummary {
         name: name.to_string(),
         path: work.display().to_string(),
+        source_path: source.display().to_string(),
+        images_path: images.display().to_string(),
+        unpacked_path: unpacked.display().to_string(),
         output_path: out.display().to_string(),
+        dist_path: dist.display().to_string(),
         partition_count,
         unpacked_count,
         total_bytes,
@@ -167,9 +229,24 @@ pub fn create_project(settings: &KitchenSettings, name: &str) -> CkResult<Projec
     }
     fs::create_dir_all(&work)?;
     fs::create_dir_all(work.join(CONFIG_DIR_NAME))?;
-    let out = project_output_dir(settings, &valid)?;
-    if out != work {
-        fs::create_dir_all(&out)?;
+    match settings.project_structure {
+        ProjectStructure::Layered => {
+            fs::create_dir_all(work.join(SOURCE_DIR_NAME))?;
+            fs::create_dir_all(work.join(IMAGES_DIR_NAME))?;
+            fs::create_dir_all(work.join(UNPACKED_DIR_NAME))?;
+            fs::create_dir_all(work.join(OUTPUT_DIR_NAME))?;
+            fs::create_dir_all(work.join(DIST_DIR_NAME))?;
+        }
+        ProjectStructure::Split => {
+            fs::create_dir_all(work.join(OUTPUT_DIR_NAME))?;
+            fs::create_dir_all(work.join(DIST_DIR_NAME))?;
+        }
+        ProjectStructure::Single => {
+            let out = project_output_dir(settings, &valid)?;
+            if out != work {
+                fs::create_dir_all(&out)?;
+            }
+        }
     }
     summarize_project_dir(settings, &valid)
 }
@@ -369,7 +446,10 @@ fn scan_dir_entries(
     dir: &Path,
     config_dir: &Path,
     parts_info: &PartsInfoMap,
+    stage: &str,
     in_output: bool,
+    allow_dirs: bool,
+    allow_files: bool,
     out: &mut Vec<PartitionEntry>,
 ) -> CkResult<()> {
     if !dir.is_dir() {
@@ -388,16 +468,13 @@ fn scan_dir_entries(
         };
 
         if meta.is_dir() {
-            if !in_output
-                && matches!(
-                    file_name.as_str(),
-                    CONFIG_DIR_NAME
-                        | OUTPUT_DIR_NAME
-                        | APK_BACKUP_DIR
-                        | "META-INF"
-                        | "fastboot_scripts"
-                )
-            {
+            if !allow_dirs {
+                continue;
+            }
+            if stage == STAGE_WORK && is_reserved_project_dir_name(&file_name) {
+                continue;
+            }
+            if stage == STAGE_SOURCE && matches!(file_name.as_str(), "META-INF" | "fastboot_scripts") {
                 continue;
             }
             let (format, fs_hint) = infer_dir_format(&path, parts_info, &file_name);
@@ -417,10 +494,29 @@ fn scan_dir_entries(
                 has_file_contexts,
                 fs_type_hint: fs_hint,
                 in_output,
+                stage: stage.to_string(),
             });
         } else if meta.is_file() {
+            if !allow_files {
+                continue;
+            }
             if is_non_partition_metadata_file(&file_name) {
                 continue;
+            }
+            if stage == STAGE_SOURCE {
+                let lower = file_name.to_ascii_lowercase();
+                if matches!(
+                    true,
+                    _ if lower.ends_with(".zip")
+                        || lower.ends_with(".tgz")
+                        || lower.ends_with(".tar")
+                        || lower.ends_with(".tar.gz")
+                        || lower.ends_with(".tar.xz")
+                        || lower.ends_with(".tar.zst")
+                        || lower.ends_with(".tar.bz2")
+                ) {
+                    continue;
+                }
             }
             let part_name = derive_partition_name(&file_name);
             let (kind, format, hint_from_file) = classify_file(&path, &file_name, &part_name);
@@ -441,10 +537,22 @@ fn scan_dir_entries(
                 has_file_contexts,
                 fs_type_hint,
                 in_output,
+                stage: stage.to_string(),
             });
         }
     }
     Ok(())
+}
+
+fn stage_sort_rank(stage: &str) -> u8 {
+    match stage {
+        STAGE_SOURCE => 0,
+        STAGE_IMAGES => 1,
+        STAGE_UNPACKED => 2,
+        STAGE_WORK => 3,
+        STAGE_OUTPUT => 4,
+        _ => 5,
+    }
 }
 
 pub fn scan_partitions(settings: &KitchenSettings, project: &str) -> CkResult<Vec<PartitionEntry>> {
@@ -457,14 +565,37 @@ pub fn scan_partitions(settings: &KitchenSettings, project: &str) -> CkResult<Ve
     let parts_info = load_parts_info(&config_dir);
 
     let mut entries = Vec::new();
-    scan_dir_entries(&work, &config_dir, &parts_info, false, &mut entries)?;
+    let source_dir = work.join(SOURCE_DIR_NAME);
+    let images_dir = work.join(IMAGES_DIR_NAME);
+    let unpacked_dir = work.join(UNPACKED_DIR_NAME);
+    let has_layered_dirs = settings.project_structure == ProjectStructure::Layered
+        || source_dir.is_dir()
+        || images_dir.is_dir()
+        || unpacked_dir.is_dir();
+
+    if has_layered_dirs {
+        if source_dir.is_dir() {
+            scan_dir_entries(&source_dir, &config_dir, &parts_info, STAGE_SOURCE, false, false, true, &mut entries)?;
+        }
+        if images_dir.is_dir() {
+            scan_dir_entries(&images_dir, &config_dir, &parts_info, STAGE_IMAGES, false, false, true, &mut entries)?;
+        }
+        if unpacked_dir.is_dir() {
+            scan_dir_entries(&unpacked_dir, &config_dir, &parts_info, STAGE_UNPACKED, false, true, false, &mut entries)?;
+        }
+    }
+
+    // Scan root work dir (for Single/Split modes and legacy projects with flat files/dirs).
+    scan_dir_entries(&work, &config_dir, &parts_info, STAGE_WORK, false, true, true, &mut entries)?;
+
     if output_dir != work && output_dir.is_dir() {
-        scan_dir_entries(&output_dir, &config_dir, &parts_info, true, &mut entries)?;
+        scan_dir_entries(&output_dir, &config_dir, &parts_info, STAGE_OUTPUT, true, true, true, &mut entries)?;
     }
 
     entries.sort_by(|a, b| {
         a.in_output
             .cmp(&b.in_output)
+            .then_with(|| stage_sort_rank(&a.stage).cmp(&stage_sort_rank(&b.stage)))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
@@ -601,10 +732,16 @@ pub fn parse_device_build_info(work_dir: &Path) -> DeviceBuildInfo {
     ];
 
     let mut parsed_files: HashMap<&str, HashMap<String, String>> = HashMap::new();
+    let unpacked_root = work_dir.join(UNPACKED_DIR_NAME);
     for &rel in DEVICE_PROP_CANDIDATES {
-        let p = work_dir.join(rel);
-        if p.is_file() {
-            parsed_files.insert(rel, parse_build_prop_file(&p));
+        let layered = unpacked_root.join(rel);
+        if layered.is_file() {
+            parsed_files.insert(rel, parse_build_prop_file(&layered));
+            continue;
+        }
+        let legacy = work_dir.join(rel);
+        if legacy.is_file() {
+            parsed_files.insert(rel, parse_build_prop_file(&legacy));
         }
     }
 
@@ -798,7 +935,11 @@ pub fn project_summary(
     if !work.is_dir() {
         return Err(CkError::NotFound(format!("project '{valid}' not found")));
     }
+    let source = project_source_dir(settings, &valid)?;
+    let images = project_images_dir(settings, &valid)?;
+    let unpacked = project_unpacked_dir(settings, &valid)?;
     let out = project_output_dir(settings, &valid)?;
+    let dist = project_dist_dir(settings, &valid)?;
     let (total_bytes, file_count, dir_count) = calc_dir_size(&work);
     let device = parse_device_build_info(&work);
     let partitions = scan_partitions(settings, &valid)?;
@@ -806,7 +947,11 @@ pub fn project_summary(
     Ok(ProjectDetailSummary {
         project: valid,
         work_path: work.display().to_string(),
+        source_path: source.display().to_string(),
+        images_path: images.display().to_string(),
+        unpacked_path: unpacked.display().to_string(),
         output_path: out.display().to_string(),
+        dist_path: dist.display().to_string(),
         total_bytes,
         file_count,
         dir_count,
@@ -1274,6 +1419,26 @@ pub fn inspect_partition_details(
     inspect_entry(settings, project, &entry)
 }
 
+pub(crate) fn parse_stage_spec(spec: &str) -> CkResult<(Option<&'static str>, String)> {
+    let trimmed = spec.trim();
+    let (stage, rest) = if let Some(name) = trimmed.strip_prefix("source/") {
+        (Some(STAGE_SOURCE), name)
+    } else if let Some(name) = trimmed.strip_prefix("images/") {
+        (Some(STAGE_IMAGES), name)
+    } else if let Some(name) = trimmed.strip_prefix("unpacked/") {
+        (Some(STAGE_UNPACKED), name)
+    } else if let Some(name) = trimmed.strip_prefix("out/") {
+        (Some(STAGE_OUTPUT), name)
+    } else if let Some(name) = trimmed.strip_prefix("output/") {
+        (Some(STAGE_OUTPUT), name)
+    } else if let Some(name) = trimmed.strip_prefix("work/") {
+        (Some(STAGE_WORK), name)
+    } else {
+        (None, trimmed)
+    };
+    Ok((stage, validate_partition_name(rest)?))
+}
+
 fn select_entry(
     settings: &KitchenSettings,
     project: &str,
@@ -1281,11 +1446,15 @@ fn select_entry(
     in_output: Option<bool>,
     allow_logical: bool,
 ) -> CkResult<PartitionEntry> {
-    let valid = validate_partition_name(file_name)?;
+    let (stage_filter, valid) = parse_stage_spec(file_name)?;
     let entries = scan_partitions(settings, project)?;
-    let mut candidates = entries
-        .iter()
-        .filter(|p| in_output.is_none_or(|out| p.in_output == out));
+    let mut candidates = entries.iter().filter(|p| {
+        if let Some(stage) = stage_filter {
+            p.stage == stage || (stage == STAGE_OUTPUT && p.in_output)
+        } else {
+            in_output.is_none_or(|out| p.in_output == out)
+        }
+    });
     candidates
         .clone()
         .find(|p| p.file_name == valid)
@@ -1393,7 +1562,13 @@ fn inspect_entry(
                 DetailRow::new("Path", target.display().to_string()),
                 DetailRow::new(
                     "Location",
-                    if matched.in_output { "output" } else { "work" },
+                    if !matched.stage.is_empty() {
+                        matched.stage.clone()
+                    } else if matched.in_output {
+                        "output".into()
+                    } else {
+                        "work".into()
+                    },
                 ),
                 DetailRow::new(
                     "Size",
@@ -1445,11 +1620,15 @@ pub fn delete_partition(
     }
 
     let mut removed_any = false;
-    let search_dirs: Vec<PathBuf> = if out != work {
-        vec![work.clone(), out]
-    } else {
-        vec![work.clone()]
-    };
+    let mut search_dirs: Vec<PathBuf> = vec![
+        work.join(SOURCE_DIR_NAME),
+        work.join(IMAGES_DIR_NAME),
+        work.join(UNPACKED_DIR_NAME),
+        work.clone(),
+    ];
+    if out != work {
+        search_dirs.push(out);
+    }
 
     for dir in search_dirs {
         if !dir.is_dir() {
@@ -1458,10 +1637,7 @@ pub fn delete_partition(
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let fname = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                fname.as_str(),
-                CONFIG_DIR_NAME | OUTPUT_DIR_NAME | APK_BACKUP_DIR
-            ) {
+            if dir == work && is_reserved_project_dir_name(&fname) {
                 continue;
             }
             let derived = derive_partition_name(&fname);

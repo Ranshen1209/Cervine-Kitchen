@@ -20,10 +20,13 @@ pub use pipeline::PartitionPatchOutcome;
 pub use project::{
     backup_count, create_project, delete_partition, delete_partition_entry, delete_project,
     derive_partition_name, inspect_file_full, inspect_file_full_with_name,
-    inspect_partition_details, inspect_partition_entry_details, list_projects, load_parts_info,
-    parse_device_build_info, project_config_dir, project_output_dir, project_summary,
-    project_work_dir, remove_apks, rename_project, restore_apks, save_parts_info, scan_apks,
-    scan_partitions, validate_partition_name, validate_project_name, PartRecord, PartsInfoMap,
+    inspect_partition_details, inspect_partition_entry_details, is_reserved_project_dir_name,
+    list_projects, load_parts_info, parse_device_build_info, project_config_dir, project_dist_dir,
+    project_images_dir, project_output_dir, project_source_dir, project_summary,
+    project_unpacked_dir, project_work_dir, remove_apks, rename_project, restore_apks,
+    save_parts_info, scan_apks, scan_partitions, validate_partition_name, validate_project_name,
+    PartRecord, PartsInfoMap, DIST_DIR_NAME, IMAGES_DIR_NAME, OUTPUT_DIR_NAME, SOURCE_DIR_NAME,
+    STAGE_IMAGES, STAGE_OUTPUT, STAGE_SOURCE, STAGE_UNPACKED, STAGE_WORK, UNPACKED_DIR_NAME,
 };
 pub use settings::{KitchenSettings, ProjectStructure, SettingsPatch};
 

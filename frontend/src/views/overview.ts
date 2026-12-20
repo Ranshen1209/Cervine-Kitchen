@@ -1,5 +1,5 @@
 import { formatBytes, formatCount, formatDateTime, orDash } from '../core/format';
-import { partitionPrimaryAction, summarizeFormats } from '../core/state';
+import { partitionEntryKey, partitionPrimaryAction, summarizeFormats } from '../core/state';
 import type { DeviceProfile } from '../core/types';
 import { badge, button, cardHead, emptyState, kvCell } from '../ui/controls';
 import { copyText, h, setChildren } from '../ui/dom';
@@ -137,7 +137,14 @@ export function createOverviewView(ctx: ViewContext): View {
           )
         : h('p', { class: 'ck-hero-sub', text: '创建或选择一个项目后，即可导入 ROM、卡刷包或分区镜像开始工作。' }),
       has
-        ? h('div', { class: 'ck-path-list' }, pathRow('工作目录', summary?.workPath ?? project?.path), pathRow('输出目录', summary?.outputPath ?? project?.outputPath))
+        ? h(
+            'div',
+            { class: 'ck-path-list' },
+            pathRow('工作目录', summary?.workPath ?? project?.path),
+            summary?.unpackedPath && summary.unpackedPath !== summary.workPath ? pathRow('解包目录', summary.unpackedPath) : null,
+            pathRow('输出目录', summary?.outputPath ?? project?.outputPath),
+            summary?.distPath && summary.distPath !== summary.outputPath ? pathRow('刷机包目录', summary.distPath) : null,
+          )
         : null,
     );
 
@@ -148,7 +155,13 @@ export function createOverviewView(ctx: ViewContext): View {
         ? quickAction('导入 ROM / 镜像', '卡刷包、payload、super 或分区镜像', 'import', () => void app.pickAndImport(), { primary: true })
         : quickAction('创建项目', '为新的 ROM 建立独立工作区', 'plus', () => ctx.switchTab('projects'), { primary: true }),
       quickAction('打开工作目录', '在文件管理器中查看', 'folderOpen', () => void app.openPath(summary?.workPath ?? project?.path), { disabled: !has }),
-      quickAction('打开输出目录', '查看打包产物', 'external', () => void app.openPath(summary?.outputPath ?? project?.outputPath), { disabled: !has }),
+      quickAction(
+        summary?.distPath && summary.distPath !== summary.outputPath ? '打开刷机包目录' : '打开输出目录',
+        summary?.distPath && summary.distPath !== summary.outputPath ? '查看 dist/ 成品卡刷包' : '查看打包产物',
+        'external',
+        () => void app.openPath(summary?.distPath ?? summary?.outputPath ?? project?.outputPath),
+        { disabled: !has },
+      ),
       quickAction(
         '快速解包',
         images.length ? `自动识别并解包 ${images.length} 个镜像` : '暂无可解包的镜像',
@@ -156,7 +169,7 @@ export function createOverviewView(ctx: ViewContext): View {
         () => {
           if (!activeProject) return;
           void app.submitJob(`解包 ${images.length} 个镜像`, () =>
-            app.api.unpack(activeProject, { partitions: images.map((p) => p.name), sourceKind: 'auto' }),
+            app.api.unpack(activeProject, { partitions: images.map(partitionEntryKey), sourceKind: 'auto' }),
           );
         },
         { disabled: !has || images.length === 0 },

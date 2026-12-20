@@ -59,11 +59,13 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import dev.cervine.kitchen.data.AppUpdateStatus
 import dev.cervine.kitchen.data.KitchenActions
 import dev.cervine.kitchen.data.KitchenUiState
 import dev.cervine.kitchen.ui.components.AppearanceBottomSheet
 import dev.cervine.kitchen.ui.components.BrandLogoBadge
 import dev.cervine.kitchen.ui.components.FloatingLiquidNavBar
+import dev.cervine.kitchen.ui.components.KitchenConfirmDialog
 import dev.cervine.kitchen.ui.components.KitchenIconButton
 import dev.cervine.kitchen.ui.components.KitchenIcons
 import dev.cervine.kitchen.ui.components.KitchenProgressBanner
@@ -110,6 +112,7 @@ internal fun KitchenRootScreen(
     onPinWorkbenchWidget: () -> Unit,
     onAddImportTile: () -> Unit,
     onAddToolsTile: () -> Unit,
+    onInstallUpdateApk: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
     val displayFont = rememberKitchenDisplayFontFamily()
@@ -262,6 +265,7 @@ internal fun KitchenRootScreen(
                                 actions = actions,
                                 onRequestExportFile = onRequestExportFile,
                                 onShareFile = onShareFile,
+                                onCopyText = onCopyText,
                                 onOpenLogDrawer = { showLogDrawer = true },
                             )
 
@@ -286,6 +290,7 @@ internal fun KitchenRootScreen(
                                 onPinWorkbenchWidget = onPinWorkbenchWidget,
                                 onAddImportTile = onAddImportTile,
                                 onAddToolsTile = onAddToolsTile,
+                                onInstallUpdateApk = onInstallUpdateApk,
                             )
                         }
                     }
@@ -494,6 +499,39 @@ internal fun KitchenRootScreen(
         onClearLogs = actions::clearLogs,
         onCopyAll = onCopyText,
         onDismiss = { showLogDrawer = false },
+    )
+
+    val update = state.appUpdate
+    val showUpdateDialog = !update.promptDismissed &&
+        (update.status == AppUpdateStatus.AVAILABLE || update.status == AppUpdateStatus.READY)
+    KitchenConfirmDialog(
+        show = showUpdateDialog,
+        title = "发现新版本 v${update.latestVersion.orEmpty()}",
+        message = buildString {
+            if (!update.releaseNotes.isNullOrBlank()) {
+                append(update.releaseNotes)
+                append("\n\n")
+            }
+            if (update.status == AppUpdateStatus.READY) {
+                append("安装包已通过 SHA-256 完整性校验，是否立即安装？")
+            } else {
+                append("可在应用内直接下载并通过 SHA-256 校验后安装。")
+            }
+        },
+        confirmText = if (update.status == AppUpdateStatus.READY) "立即安装" else "立即下载",
+        dismissText = "稍后提醒",
+        danger = false,
+        onConfirm = {
+            if (update.status == AppUpdateStatus.READY && !update.downloadedApkPath.isNullOrBlank()) {
+                actions.dismissAppUpdatePrompt(skipVersion = false)
+                onInstallUpdateApk(update.downloadedApkPath)
+            } else {
+                actions.dismissAppUpdatePrompt(skipVersion = false)
+                actions.downloadAppUpdate()
+                selectedTab = KitchenTab.SETTINGS
+            }
+        },
+        onDismiss = { actions.dismissAppUpdatePrompt(skipVersion = true) },
     )
 }
 

@@ -409,11 +409,17 @@ fn cmd_project(
             name,
             source_path,
             auto_unpack,
+            keep_source_archive,
         } => {
             let req = ImportRequest {
                 source_path: source_path.to_string_lossy().to_string(),
                 source_name: None,
                 auto_unpack: Some(auto_unpack),
+                keep_source_archive: if keep_source_archive {
+                    Some(true)
+                } else {
+                    None
+                },
             };
             let files = engine.import_source_sync(&name, &req, sink)?;
             if as_json {
@@ -598,12 +604,14 @@ fn cmd_project(
             hybrid,
             device_code,
             zstd_threshold_mb,
+            images,
         } => {
             let req = PackZipRequest {
                 output_path: output.map(|p| p.to_string_lossy().to_string()),
                 hybrid_mode: hybrid,
                 device_code,
                 zstd_threshold_mb: Some(zstd_threshold_mb),
+                images,
             };
             let zip_path = engine.pack_rom_zip_sync(&name, &req, sink)?;
             let size_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);

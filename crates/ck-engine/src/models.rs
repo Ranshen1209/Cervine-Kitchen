@@ -7,7 +7,15 @@ use serde::{Deserialize, Serialize};
 pub struct ProjectSummary {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub images_path: String,
+    #[serde(default)]
+    pub unpacked_path: String,
     pub output_path: String,
+    #[serde(default)]
+    pub dist_path: String,
     pub partition_count: usize,
     pub unpacked_count: usize,
     pub total_bytes: u64,
@@ -45,6 +53,8 @@ pub struct PartitionEntry {
     pub has_file_contexts: bool,
     pub fs_type_hint: Option<String>,
     pub in_output: bool,
+    #[serde(default)]
+    pub stage: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +62,15 @@ pub struct PartitionEntry {
 pub struct ProjectDetailSummary {
     pub project: String,
     pub work_path: String,
+    #[serde(default)]
+    pub source_path: String,
+    #[serde(default)]
+    pub images_path: String,
+    #[serde(default)]
+    pub unpacked_path: String,
     pub output_path: String,
+    #[serde(default)]
+    pub dist_path: String,
     pub total_bytes: u64,
     pub file_count: usize,
     pub dir_count: usize,
@@ -151,6 +169,7 @@ pub struct ImportRequest {
     pub source_path: String,
     pub source_name: Option<String>,
     pub auto_unpack: Option<bool>,
+    pub keep_source_archive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -270,6 +289,8 @@ pub struct PackZipRequest {
     pub hybrid_mode: bool,
     pub device_code: Option<String>,
     pub zstd_threshold_mb: Option<u64>,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

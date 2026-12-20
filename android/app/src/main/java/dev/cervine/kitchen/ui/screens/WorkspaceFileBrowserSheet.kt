@@ -101,12 +101,20 @@ fun WorkspaceFileBrowserSheet(
     show: Boolean,
     initialRelPath: String,
     activeProject: String?,
+    projectWorkPath: String,
     actions: KitchenActions,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val c = LocalKitchenColors.current
     val scope = rememberCoroutineScope()
+
+    fun resolveAbsPath(rel: String): String {
+        val base = projectWorkPath.trimEnd('/')
+        if (base.isEmpty()) return rel
+        val clean = rel.trim('/')
+        return if (clean.isEmpty()) base else "$base/$clean"
+    }
 
     var currentRelPath by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<WorkspaceDirEntryDto>>(emptyList()) }
@@ -277,12 +285,25 @@ fun WorkspaceFileBrowserSheet(
                 }
 
                 KitchenInsetPanel(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
-                    Text(
-                        text = activeEditPath,
-                        color = c.textMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = resolveAbsPath(activeEditPath),
+                            color = c.textMuted,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        KitchenIconButton(
+                            icon = KitchenIcons.Copy,
+                            contentDescription = "复制文件路径",
+                            sizeDp = 28,
+                            onClick = { onCopyText(resolveAbsPath(activeEditPath)) },
+                        )
+                    }
                 }
 
                 when {
@@ -370,6 +391,15 @@ fun WorkspaceFileBrowserSheet(
                         mono = true,
                     )
                     Spacer(Modifier.weight(1f))
+                    if (projectWorkPath.isNotBlank()) {
+                        KitchenButton(
+                            text = "复制路径",
+                            icon = KitchenIcons.Copy,
+                            style = ButtonStyle.SECONDARY,
+                            compact = true,
+                            onClick = { onCopyText(resolveAbsPath(currentRelPath)) },
+                        )
+                    }
                     KitchenIconButton(
                         icon = KitchenIcons.Refresh,
                         contentDescription = "刷新目录",
@@ -450,6 +480,7 @@ fun WorkspaceFileBrowserSheet(
                                             openTextEditor(entry)
                                         }
                                     },
+                                    onCopyPath = { onCopyText(resolveAbsPath(entry.relPath)) },
                                     onDelete = { pendingDelete = entry },
                                 )
                             }
@@ -520,6 +551,7 @@ private fun BreadcrumbChip(
 private fun WorkspaceEntryRow(
     entry: WorkspaceDirEntryDto,
     onClick: () -> Unit,
+    onCopyPath: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val c = LocalKitchenColors.current
@@ -589,6 +621,12 @@ private fun WorkspaceEntryRow(
                 modifier = Modifier.size(16.dp),
             )
         }
+        KitchenIconButton(
+            icon = KitchenIcons.Copy,
+            contentDescription = "复制 ${entry.name} 路径",
+            sizeDp = 30,
+            onClick = onCopyPath,
+        )
         KitchenIconButton(
             icon = KitchenIcons.Trash,
             contentDescription = "删除 ${entry.name}",
