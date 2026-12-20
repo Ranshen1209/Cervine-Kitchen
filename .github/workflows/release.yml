@@ -241,10 +241,11 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Decode optional release signing keystore
+      - name: Decode required release signing keystore
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          TRIGGER_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           if [ -n "$KEYSTORE_B64" ]; then
@@ -255,6 +256,9 @@ jobs:
             fi
             echo "KEYSTORE_FILE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
             echo "ANDROID_RELEASE_SIGNING_CONFIGURED=1" >> "$GITHUB_ENV"
+          elif [[ "$TRIGGER_REF" == refs/tags/v* ]]; then
+            echo "::error::Tagged release builds require ANDROID_KEYSTORE_BASE64 secret; refusing debug-signed APK." >&2
+            exit 1
           else
             echo "ANDROID_RELEASE_SIGNING_CONFIGURED=0" >> "$GITHUB_ENV"
           fi
@@ -273,27 +277,26 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          TRIGGER_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
           BUILD_TOOLS="$(find "${ANDROID_HOME}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
-          CERT_INFO="$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK")"
+          CERT_INFO="$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK")"
           printf '%s\n' "$CERT_INFO"
-          if [ "${ANDROID_RELEASE_SIGNING_CONFIGURED:-0}" = "1" ]; then
+          if [ "${ANDROID_RELEASE_SIGNING_CONFIGURED:-0}" = "1" ] || [[ "$TRIGGER_REF" == refs/tags/v* ]]; then
             if ! grep -Eq 'certificate DN:' <<< "$CERT_INFO"; then
               echo "::error::apksigner did not report a signing certificate DN for $APK" >&2
               exit 1
             fi
             if grep -Eiq 'certificate DN:.*[:,[:space:]]CN="?Android Debug"?[[:space:]]*(,|$)' <<< "$CERT_INFO"; then
-              echo "::error::ANDROID_KEYSTORE_BASE64 is configured, but $APK fell back to the Android Debug certificate!" >&2
+              echo "::error::Release APK fell back to the Android Debug certificate!" >&2
               exit 1
             fi
-          else
-            if grep -Eiq 'certificate DN:.*[:,[:space:]]CN="?Android Debug"?[[:space:]]*(,|$)' <<< "$CERT_INFO"; then
-              echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; $APK is signed with the Android Debug fallback certificate."
-            else
-              echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; release APK was built without CI release keystore secret."
+            if ! grep -Eq 'Verified using v[23] scheme \(APK Signature Scheme v[23]\): true' <<< "$CERT_INFO"; then
+              echo "::error::Release APK is missing APK Signature Scheme v2/v3!" >&2
+              exit 1
             fi
           fi
           mkdir -p release-staging
