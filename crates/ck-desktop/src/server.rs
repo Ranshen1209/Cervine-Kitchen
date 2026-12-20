@@ -58,7 +58,13 @@ impl AppState {
         window: Option<WindowController>,
         static_dir: Option<PathBuf>,
     ) -> Self {
-        Self::with_updater(engine, frameless, window, static_dir, Arc::new(UpdateManager::new()))
+        Self::with_updater(
+            engine,
+            frameless,
+            window,
+            static_dir,
+            Arc::new(UpdateManager::new()),
+        )
     }
 
     pub fn with_updater(
@@ -386,7 +392,12 @@ impl PartitionEntryQuery {
     }
 
     fn target_spec(&self, part: &str) -> String {
-        if let Some(stage) = self.stage.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(stage) = self
+            .stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !part.contains('/') {
                 return format!("{stage}/{part}");
             }

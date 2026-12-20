@@ -6,7 +6,9 @@
 //! - Never logs redirected CDN 302 target URLs.
 //! - On Windows, performs atomic rename-to-`.old` binary replacement (no `.ps1`/`.bat` scripts dropped to disk).
 
-use crate::window::{WindowCommand, WindowController};
+#[cfg(target_os = "windows")]
+use crate::window::WindowCommand;
+use crate::window::WindowController;
 use chrono::Utc;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -16,10 +18,13 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(target_os = "windows")]
 use zip::ZipArchive;
 
 pub const DEFAULT_UPDATE_INDEX_URL: &str = "https://cervine.cc/tools-index-v1.json";
@@ -114,7 +119,12 @@ impl UpdateManager {
             .unwrap_or_else(|| DEFAULT_UPDATE_INDEX_URL.to_string());
         let tool_id = default_platform_tool_id().map(ToString::to_string);
         let cache_dir = std::env::temp_dir().join("cervine-kitchen-updates");
-        Self::with_config(index_url, tool_id, env!("CARGO_PKG_VERSION").to_string(), cache_dir)
+        Self::with_config(
+            index_url,
+            tool_id,
+            env!("CARGO_PKG_VERSION").to_string(),
+            cache_dir,
+        )
     }
 
     pub fn with_config(
@@ -356,16 +366,16 @@ impl UpdateManager {
         let cache_dir = self.cache_dir.clone();
 
         tokio::spawn(async move {
-            let res = run_download_task(
+            let res = run_download_task(DownloadTaskSpec {
                 client,
                 cache_dir,
                 download_url,
                 file_name,
                 expected_size,
                 expected_sha256,
-                Arc::clone(&cancel_flag),
-                Arc::clone(&inner),
-            )
+                cancel_flag: Arc::clone(&cancel_flag),
+                inner: Arc::clone(&inner),
+            })
             .await;
 
             let mut guard = inner.lock();
@@ -443,12 +453,12 @@ impl UpdateManager {
         #[cfg(target_os = "macos")]
         {
             let _ = (&self.cache_dir, &version, window);
-            open::that(&downloaded_path)
-                .map_err(|err| format!("无法打开安装包: {err}"))?;
+            open::that(&downloaded_path).map_err(|err| format!("无法打开安装包: {err}"))?;
             Ok(ApplyUpdateResult {
                 ok: true,
                 action: "opened_installer".to_string(),
-                message: "已通过 SHA-256 校验并打开安装包，请拖入 Applications 完成更新。".to_string(),
+                message: "已通过 SHA-256 校验并打开安装包，请拖入 Applications 完成更新。"
+                    .to_string(),
                 path: Some(downloaded_path.display().to_string()),
             })
         }
@@ -456,8 +466,7 @@ impl UpdateManager {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = (&self.cache_dir, &version, window);
-            open::that(&downloaded_path)
-                .map_err(|err| format!("无法打开更新包: {err}"))?;
+            open::that(&downloaded_path).map_err(|err| format!("无法打开更新包: {err}"))?;
             Ok(ApplyUpdateResult {
                 ok: true,
                 action: "opened_installer".to_string(),
@@ -485,7 +494,7 @@ enum DownloadFailure {
     Failed(String),
 }
 
-async fn run_download_task(
+struct DownloadTaskSpec {
     client: reqwest::Client,
     cache_dir: PathBuf,
     download_url: String,
@@ -494,9 +503,23 @@ async fn run_download_task(
     expected_sha256: String,
     cancel_flag: Arc<AtomicBool>,
     inner: Arc<Mutex<InnerState>>,
-) -> Result<PathBuf, DownloadFailure> {
+}
+
+async fn run_download_task(spec: DownloadTaskSpec) -> Result<PathBuf, DownloadFailure> {
+    let DownloadTaskSpec {
+        client,
+        cache_dir,
+        download_url,
+        file_name,
+        expected_size,
+        expected_sha256,
+        cancel_flag,
+        inner,
+    } = spec;
     if !is_allowed_update_url(&download_url) {
-        return Err(DownloadFailure::Failed("更新下载地址必须使用 HTTPS".to_string()));
+        return Err(DownloadFailure::Failed(
+            "更新下载地址必须使用 HTTPS".to_string(),
+        ));
     }
     fs::create_dir_all(&cache_dir)
         .map_err(|err| DownloadFailure::Failed(format!("创建更新缓存目录失败: {err}")))?;
@@ -614,14 +637,19 @@ fn apply_windows_update(
 ) -> Result<ApplyUpdateResult, String> {
     let safe_ver: String = version
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let staging_dir = cache_dir.join(format!("staging-{safe_ver}"));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
-    fs::create_dir_all(&staging_dir)
-        .map_err(|err| format!("创建更新解压目录失败: {err}"))?;
+    fs::create_dir_all(&staging_dir).map_err(|err| format!("创建更新解压目录失败: {err}"))?;
 
     extract_update_zip_safe(archive_path, &staging_dir)?;
 
@@ -629,8 +657,8 @@ fn apply_windows_update(
         .ok_or_else(|| "更新压缩包内未找到 cervine-kitchen.exe".to_string())?;
     let new_cli = find_file_recursive(&staging_dir, "cervine-kitchen-cli.exe");
 
-    let current_exe = std::env::current_exe()
-        .map_err(|err| format!("无法获取当前可执行文件路径: {err}"))?;
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("无法获取当前可执行文件路径: {err}"))?;
     let install_dir = current_exe
         .parent()
         .ok_or_else(|| "无法定位当前安装目录".to_string())?;
@@ -664,7 +692,8 @@ fn apply_windows_update(
             Ok(ApplyUpdateResult {
                 ok: true,
                 action: "opened_folder".to_string(),
-                message: "当前安装目录无写入权限，已打开解压后的新版本目录，请关闭程序后手动替换。".to_string(),
+                message: "当前安装目录无写入权限，已打开解压后的新版本目录，请关闭程序后手动替换。"
+                    .to_string(),
                 path: Some(staging_dir.display().to_string()),
             })
         }
@@ -713,8 +742,10 @@ fn extract_update_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), Strin
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| format!("创建父目录失败: {err}"))?;
             }
-            let mut out = File::create(&target).map_err(|err| format!("创建解压文件失败: {err}"))?;
-            std::io::copy(&mut entry, &mut out).map_err(|err| format!("解压更新文件失败: {err}"))?;
+            let mut out =
+                File::create(&target).map_err(|err| format!("创建解压文件失败: {err}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|err| format!("解压更新文件失败: {err}"))?;
         }
     }
     Ok(())
@@ -777,11 +808,12 @@ fn is_allowed_update_url(raw: &str) -> bool {
 
 fn resolve_download_url(index_url: &str, download_path: &str) -> Result<String, String> {
     let path = download_path.trim();
-    if !path.starts_with("/tools/") || path.contains("..") || path.chars().any(char::is_whitespace) {
+    if !path.starts_with("/tools/") || path.contains("..") || path.chars().any(char::is_whitespace)
+    {
         return Err("更新清单中的下载地址不合法".to_string());
     }
-    let parsed = reqwest::Url::parse(index_url)
-        .map_err(|err| format!("无效的更新索引地址: {err}"))?;
+    let parsed =
+        reqwest::Url::parse(index_url).map_err(|err| format!("无效的更新索引地址: {err}"))?;
     let mut target = parsed;
     target.set_path(path);
     target.set_query(None);
@@ -806,7 +838,11 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn verify_file_integrity(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+fn verify_file_integrity(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|err| format!("读取更新文件失败: {err}"))?;
     if meta.len() != expected_size {
         return Err(format!(
@@ -887,7 +923,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url, "https://cervine.cc/tools/cervine-kitchen-windows");
-        assert!(resolve_download_url("https://cervine.cc/tools-index-v1.json", "/etc/passwd").is_err());
-        assert!(resolve_download_url("https://cervine.cc/tools-index-v1.json", "/tools/../secret").is_err());
+        assert!(
+            resolve_download_url("https://cervine.cc/tools-index-v1.json", "/etc/passwd").is_err()
+        );
+        assert!(
+            resolve_download_url("https://cervine.cc/tools-index-v1.json", "/tools/../secret")
+                .is_err()
+        );
     }
 }

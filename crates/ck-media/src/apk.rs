@@ -1278,7 +1278,13 @@ pub fn scan_project_apks(project_root: &Path, sink: &dyn ProgressSink) -> CkResu
                 && e.file_type().is_dir()
                 && matches!(
                     name.as_ref(),
-                    "source" | "images" | "output" | "dist" | "config" | "META-INF" | "fastboot_scripts"
+                    "source"
+                        | "images"
+                        | "output"
+                        | "dist"
+                        | "config"
+                        | "META-INF"
+                        | "fastboot_scripts"
                 )
             {
                 return false;

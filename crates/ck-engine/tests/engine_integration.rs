@@ -2025,11 +2025,26 @@ fn layered_workspace_end_to_end_isolation_and_keep_source_archive() {
 
     let created = engine.create_project("layered_lab").unwrap();
     let work_dir = tmp.path().join("work").join("layered_lab");
-    assert_eq!(created.source_path, work_dir.join("source").display().to_string());
-    assert_eq!(created.images_path, work_dir.join("images").display().to_string());
-    assert_eq!(created.unpacked_path, work_dir.join("unpacked").display().to_string());
-    assert_eq!(created.output_path, work_dir.join("output").display().to_string());
-    assert_eq!(created.dist_path, work_dir.join("dist").display().to_string());
+    assert_eq!(
+        created.source_path,
+        work_dir.join("source").display().to_string()
+    );
+    assert_eq!(
+        created.images_path,
+        work_dir.join("images").display().to_string()
+    );
+    assert_eq!(
+        created.unpacked_path,
+        work_dir.join("unpacked").display().to_string()
+    );
+    assert_eq!(
+        created.output_path,
+        work_dir.join("output").display().to_string()
+    );
+    assert_eq!(
+        created.dist_path,
+        work_dir.join("dist").display().to_string()
+    );
     for sub in ["source", "images", "unpacked", "output", "dist", "config"] {
         assert!(work_dir.join(sub).is_dir(), "expected {sub}/ directory");
     }
@@ -2042,7 +2057,8 @@ fn layered_workspace_end_to_end_isolation_and_keep_source_archive() {
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         zw.start_file("payload.bin", opts).unwrap();
         zw.write_all(&payload).unwrap();
-        zw.start_file("META-INF/com/android/metadata", opts).unwrap();
+        zw.start_file("META-INF/com/android/metadata", opts)
+            .unwrap();
         zw.write_all(b"post-device=songyuan\n").unwrap();
         zw.finish().unwrap();
     }
@@ -2144,10 +2160,18 @@ fn layered_workspace_end_to_end_isolation_and_keep_source_archive() {
 
     // scan_partitions reports exact stage tags and ignores source/miui_hyperos4.zip
     let parts = engine.scan_partitions("layered_lab").unwrap();
-    assert!(parts.iter().any(|p| p.file_name == "payload.bin" && p.stage == "source"));
-    assert!(parts.iter().any(|p| p.file_name == "boot.img" && p.stage == "images"));
-    assert!(parts.iter().any(|p| p.file_name == "product" && p.stage == "unpacked"));
-    assert!(parts.iter().any(|p| p.file_name == "product.img" && p.stage == "output"));
+    assert!(parts
+        .iter()
+        .any(|p| p.file_name == "payload.bin" && p.stage == "source"));
+    assert!(parts
+        .iter()
+        .any(|p| p.file_name == "boot.img" && p.stage == "images"));
+    assert!(parts
+        .iter()
+        .any(|p| p.file_name == "product" && p.stage == "unpacked"));
+    assert!(parts
+        .iter()
+        .any(|p| p.file_name == "product.img" && p.stage == "output"));
     assert!(!parts.iter().any(|p| p.file_name == "miui_hyperos4.zip"));
 }
 
@@ -2160,8 +2184,16 @@ fn pack_rom_zip_isolates_dist_skips_unpacked_dirs_zips_and_dedupes_super_logical
     let work_dir = tmp.path().join("work/zip_safe_lab");
 
     // Seed all stages with realistic artifacts + potential hazards
-    fs::write(work_dir.join("source/payload.bin"), b"CrAU_should_never_pack").unwrap();
-    fs::write(work_dir.join("source/original_rom.zip"), b"PK_should_never_pack").unwrap();
+    fs::write(
+        work_dir.join("source/payload.bin"),
+        b"CrAU_should_never_pack",
+    )
+    .unwrap();
+    fs::write(
+        work_dir.join("source/original_rom.zip"),
+        b"PK_should_never_pack",
+    )
+    .unwrap();
     fs::write(work_dir.join("images/boot.img"), b"STOCK_BOOT").unwrap();
     fs::write(work_dir.join("images/system.img"), b"STOCK_SYSTEM_LOGICAL").unwrap();
     fs::write(work_dir.join("images/vendor.img"), b"STOCK_VENDOR_LOGICAL").unwrap();
@@ -2199,7 +2231,10 @@ fn pack_rom_zip_isolates_dist_skips_unpacked_dirs_zips_and_dedupes_super_logical
         assert!(!names.iter().any(|n| n == "system.img"), "{names:?}");
         assert!(!names.iter().any(|n| n == "vendor.img"), "{names:?}");
         // Hazards strictly absent
-        assert!(!names.iter().any(|n| n.contains("payload.bin")), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains("payload.bin")),
+            "{names:?}"
+        );
         assert!(!names.iter().any(|n| n.ends_with(".zip")), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("unpacked")), "{names:?}");
         assert!(!names.iter().any(|n| n.contains("leak")), "{names:?}");

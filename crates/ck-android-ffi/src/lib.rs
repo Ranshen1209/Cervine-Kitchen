@@ -567,10 +567,10 @@ impl KitchenBridge {
                     if !meta.is_file() {
                         continue;
                     }
-                    if category == "work" {
-                        if !is_artifact(&name) || name.eq_ignore_ascii_case("payload.bin") {
-                            continue;
-                        }
+                    if category == "work"
+                        && (!is_artifact(&name) || name.eq_ignore_ascii_case("payload.bin"))
+                    {
+                        continue;
                     }
                     let modified = meta
                         .modified()

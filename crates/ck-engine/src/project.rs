@@ -442,16 +442,26 @@ pub(crate) fn is_non_partition_metadata_file(file_name: &str) -> bool {
     IGNORED_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
+struct StageScanOptions<'a> {
+    stage: &'a str,
+    in_output: bool,
+    allow_dirs: bool,
+    allow_files: bool,
+}
+
 fn scan_dir_entries(
     dir: &Path,
     config_dir: &Path,
     parts_info: &PartsInfoMap,
-    stage: &str,
-    in_output: bool,
-    allow_dirs: bool,
-    allow_files: bool,
+    opts: StageScanOptions<'_>,
     out: &mut Vec<PartitionEntry>,
 ) -> CkResult<()> {
+    let StageScanOptions {
+        stage,
+        in_output,
+        allow_dirs,
+        allow_files,
+    } = opts;
     if !dir.is_dir() {
         return Ok(());
     }
@@ -474,7 +484,9 @@ fn scan_dir_entries(
             if stage == STAGE_WORK && is_reserved_project_dir_name(&file_name) {
                 continue;
             }
-            if stage == STAGE_SOURCE && matches!(file_name.as_str(), "META-INF" | "fastboot_scripts") {
+            if stage == STAGE_SOURCE
+                && matches!(file_name.as_str(), "META-INF" | "fastboot_scripts")
+            {
                 continue;
             }
             let (format, fs_hint) = infer_dir_format(&path, parts_info, &file_name);
@@ -575,21 +587,76 @@ pub fn scan_partitions(settings: &KitchenSettings, project: &str) -> CkResult<Ve
 
     if has_layered_dirs {
         if source_dir.is_dir() {
-            scan_dir_entries(&source_dir, &config_dir, &parts_info, STAGE_SOURCE, false, false, true, &mut entries)?;
+            scan_dir_entries(
+                &source_dir,
+                &config_dir,
+                &parts_info,
+                StageScanOptions {
+                    stage: STAGE_SOURCE,
+                    in_output: false,
+                    allow_dirs: false,
+                    allow_files: true,
+                },
+                &mut entries,
+            )?;
         }
         if images_dir.is_dir() {
-            scan_dir_entries(&images_dir, &config_dir, &parts_info, STAGE_IMAGES, false, false, true, &mut entries)?;
+            scan_dir_entries(
+                &images_dir,
+                &config_dir,
+                &parts_info,
+                StageScanOptions {
+                    stage: STAGE_IMAGES,
+                    in_output: false,
+                    allow_dirs: false,
+                    allow_files: true,
+                },
+                &mut entries,
+            )?;
         }
         if unpacked_dir.is_dir() {
-            scan_dir_entries(&unpacked_dir, &config_dir, &parts_info, STAGE_UNPACKED, false, true, false, &mut entries)?;
+            scan_dir_entries(
+                &unpacked_dir,
+                &config_dir,
+                &parts_info,
+                StageScanOptions {
+                    stage: STAGE_UNPACKED,
+                    in_output: false,
+                    allow_dirs: true,
+                    allow_files: false,
+                },
+                &mut entries,
+            )?;
         }
     }
 
     // Scan root work dir (for Single/Split modes and legacy projects with flat files/dirs).
-    scan_dir_entries(&work, &config_dir, &parts_info, STAGE_WORK, false, true, true, &mut entries)?;
+    scan_dir_entries(
+        &work,
+        &config_dir,
+        &parts_info,
+        StageScanOptions {
+            stage: STAGE_WORK,
+            in_output: false,
+            allow_dirs: true,
+            allow_files: true,
+        },
+        &mut entries,
+    )?;
 
     if output_dir != work && output_dir.is_dir() {
-        scan_dir_entries(&output_dir, &config_dir, &parts_info, STAGE_OUTPUT, true, true, true, &mut entries)?;
+        scan_dir_entries(
+            &output_dir,
+            &config_dir,
+            &parts_info,
+            StageScanOptions {
+                stage: STAGE_OUTPUT,
+                in_output: true,
+                allow_dirs: true,
+                allow_files: true,
+            },
+            &mut entries,
+        )?;
     }
 
     entries.sort_by(|a, b| {

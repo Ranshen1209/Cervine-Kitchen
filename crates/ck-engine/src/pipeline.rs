@@ -6,8 +6,8 @@ use crate::project::{
     derive_partition_name, is_non_partition_metadata_file, is_reserved_project_dir_name,
     load_parts_info, parse_stage_spec, project_config_dir, project_dist_dir, project_images_dir,
     project_output_dir, project_source_dir, project_unpacked_dir, project_work_dir,
-    save_parts_info, PartRecord, STAGE_IMAGES, STAGE_OUTPUT, STAGE_SOURCE,
-    STAGE_UNPACKED, STAGE_WORK,
+    save_parts_info, PartRecord, STAGE_IMAGES, STAGE_OUTPUT, STAGE_SOURCE, STAGE_UNPACKED,
+    STAGE_WORK,
 };
 use crate::settings::{KitchenSettings, ProjectStructure};
 use ck_common::io_util::{persist_temp_file, temp_file_for};
@@ -382,8 +382,8 @@ fn route_staged_import(
         if !ft.is_file() {
             continue;
         }
-        let to_images =
-            should_route_extracted_file_to_images(&src_path, &fname) || is_sdat_companion_file(&fname);
+        let to_images = should_route_extracted_file_to_images(&src_path, &fname)
+            || is_sdat_companion_file(&fname);
         let dst = if to_images {
             image_count += 1;
             images_dir.join(&fname)
@@ -1074,7 +1074,11 @@ pub fn unpack_partitions(
             .into_iter()
             .find_map(|dir| find_file_with_format(dir, format, names))
             .ok_or_else(|| CkError::NotFound(format!("{} not found in project", names[0])))?;
-        sink.info(&format!("Extracting {} -> {}", src.display(), dirs.images.display()));
+        sink.info(&format!(
+            "Extracting {} -> {}",
+            src.display(),
+            dirs.images.display()
+        ));
         let filter = (!inner.is_empty()).then_some(inner.as_slice());
         let outputs = match format {
             ImageFormat::Payload => {
@@ -1208,7 +1212,8 @@ pub fn unpack_partitions(
                         source_format: Some("ext4".into()),
                     },
                 );
-                let summary = extract_ext4(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
+                let summary =
+                    extract_ext4(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
                 sink.info(&format!(
                     "Extracted EXT4 {part_name}: {} files, {} dirs, {} symlinks",
                     summary.files, summary.dirs, summary.symlinks
@@ -1269,7 +1274,8 @@ pub fn unpack_partitions(
                         source_format: Some("f2fs".into()),
                     },
                 );
-                let summary = extract_f2fs(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
+                let summary =
+                    extract_f2fs(&current, &out_part_dir, &dirs.config, &part_name, sink)?;
                 sink.info(&format!(
                     "Extracted F2FS {part_name} (builtin): {} files, {} dirs, {} symlinks",
                     summary.files, summary.dirs, summary.symlinks

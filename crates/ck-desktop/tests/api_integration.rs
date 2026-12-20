@@ -1141,7 +1141,10 @@ async fn updater_check_download_verify_and_reject_corrupt_sha256() {
             break;
         }
         assert_ne!(st["status"], "error", "unexpected download error: {st}");
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for update download: {st}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for update download: {st}"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
@@ -1154,8 +1157,17 @@ async fn updater_check_download_verify_and_reject_corrupt_sha256() {
     ));
     let bad_state = AppState::with_updater(engine, false, None, None, bad_updater);
     let bad_server = TestServer::start(bad_state, ServerOptions::default()).await;
-    assert_eq!(bad_server.post("/api/update/check", json!({})).await.status, 200);
-    assert_eq!(bad_server.post("/api/update/download", json!({})).await.status, 200);
+    assert_eq!(
+        bad_server.post("/api/update/check", json!({})).await.status,
+        200
+    );
+    assert_eq!(
+        bad_server
+            .post("/api/update/download", json!({}))
+            .await
+            .status,
+        200
+    );
     let bad_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let st = bad_server.get("/api/update/status").await.json();
@@ -1165,7 +1177,10 @@ async fn updater_check_download_verify_and_reject_corrupt_sha256() {
             break;
         }
         assert_ne!(st["status"], "ready");
-        assert!(tokio::time::Instant::now() < bad_deadline, "timed out waiting for bad SHA error: {st}");
+        assert!(
+            tokio::time::Instant::now() < bad_deadline,
+            "timed out waiting for bad SHA error: {st}"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }

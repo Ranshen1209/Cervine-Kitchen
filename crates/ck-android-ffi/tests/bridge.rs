@@ -364,7 +364,9 @@ fn erofs_round_trip_cancellation_cleanup_and_export() {
     let outputs = parse(b.list_output_files_json("rom".into()));
     let outputs_arr = outputs.as_array().unwrap();
     assert_eq!(outputs_arr[0]["category"], "dist");
-    assert!(outputs_arr.iter().any(|e| e["category"] == "output" && e["absPath"] == packed[0]));
+    assert!(outputs_arr
+        .iter()
+        .any(|e| e["category"] == "output" && e["absPath"] == packed[0]));
     // Source / stock images must not leak into export center in Layered mode
     fs::write(dir.path().join("work/rom/source/payload.bin"), b"CrAU").unwrap();
     fs::write(dir.path().join("work/rom/images/boot.img"), b"boot").unwrap();
