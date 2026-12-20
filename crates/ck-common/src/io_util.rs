@@ -227,21 +227,51 @@ pub fn ensure_parent_dir(path: &Path) -> CkResult<()> {
     Ok(())
 }
 
-pub fn write_file_atomic(path: &Path, data: &[u8]) -> CkResult<()> {
-    ensure_parent_dir(path)?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let tmp_path = parent.join(format!(".{fname}.{}.tmp", std::process::id()));
+/// Compare existing files, following symlinks (including Linux /proc/self/fd handles).
+pub fn same_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
     {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a),fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(),a.ino()) == (b.dev(),b.ino()))
     }
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    #[cfg(not(unix))]
+    {
+        let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            a.as_os_str() == b.as_os_str()
+                || matches!((a.to_str(),b.to_str()),(Some(a),Some(b)) if a.to_lowercase()==b.to_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
     }
-    fs::rename(&tmp_path, path)?;
+}
+
+/// Stage beside the destination, so persist can replace it atomically even across mounts.
+/// Dropping the temporary file on any error also removes its directory entry.
+pub fn temp_file_for(dst: &Path) -> CkResult<tempfile::NamedTempFile> {
+    ensure_parent_dir(dst)?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+pub fn persist_temp_file(temp: tempfile::NamedTempFile, dst: &Path) -> CkResult<()> {
+    temp.persist(dst).map_err(|e| e.error)?;
     Ok(())
+}
+
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> CkResult<()> {
+    let mut temp = temp_file_for(path)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    persist_temp_file(temp, path)
 }
 
 pub fn calc_dir_size(root: &Path) -> (u64, usize, usize) {
@@ -269,6 +299,33 @@ pub fn calc_dir_size(root: &Path) -> (u64, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_follows_existing_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let other = dir.path().join("other");
+        assert!(!same_file_identity(&path, &path));
+        fs::write(&path, b"a").unwrap();
+        assert!(same_file_identity(&path, &dir.path().join("./sample")));
+        assert!(!same_file_identity(&path, &other));
+        #[cfg(windows)]
+        assert!(same_file_identity(&path, &dir.path().join("SAMPLE")));
+        #[cfg(unix)]
+        {
+            fs::hard_link(&path, &other).unwrap();
+            assert!(same_file_identity(&path, &other));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&path).unwrap();
+            assert!(same_file_identity(
+                &path,
+                Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd()))
+            ));
+        }
+    }
 
     #[test]
     fn rejects_path_traversal() {

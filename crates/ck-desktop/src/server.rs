@@ -2,9 +2,10 @@
 //! plus static UI asset serving (optional `embed-ui` or runtime `ServeDir` fallback).
 
 use crate::window::{WindowCommand, WindowController};
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequest, Path as AxumPath, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, Path as AxumPath, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
@@ -180,6 +181,15 @@ impl From<JsonRejection> for ApiError {
     }
 }
 
+impl From<QueryRejection> for ApiError {
+    fn from(rej: QueryRejection) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: rej.body_text(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -207,6 +217,22 @@ where
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let Json(value) = Json::<T>::from_request(req, state).await?;
+        Ok(Self(value))
+    }
+}
+
+/// Custom query extractor returning structured `{ "ok": false, "error": "..." }` on rejection.
+struct ApiQuery<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Query(value) = Query::<T>::from_request_parts(parts, state).await?;
         Ok(Self(value))
     }
 }
@@ -328,6 +354,20 @@ struct RenameProjectRequest {
 #[serde(rename_all = "camelCase")]
 struct PartitionsResponse {
     partitions: Vec<PartitionEntry>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PartitionEntryQuery {
+    #[serde(alias = "in_output")]
+    in_output: Option<bool>,
+    exact: Option<bool>,
+}
+
+impl PartitionEntryQuery {
+    fn use_exact(&self) -> bool {
+        self.exact.unwrap_or(false) || self.in_output.is_some()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -476,7 +516,7 @@ struct MpkInspectRequest {
 struct MpkInspectEntry {
     name: String,
     size_bytes: u64,
-    compressed_bytes: u64,
+    compressed_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -489,6 +529,13 @@ struct MpkInspectResponse {
 #[serde(rename_all = "camelCase")]
 struct JobsListResponse {
     jobs: Vec<JobInfo>,
+}
+
+#[derive(Debug, Serialize)]
+struct WsResyncEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    skipped: u64,
 }
 
 // ============================================================================
@@ -853,12 +900,16 @@ async fn list_partitions(
 async fn partition_details(
     State(state): State<AppState>,
     AxumPath((name, part)): AxumPath<(String, String)>,
+    ApiQuery(query): ApiQuery<PartitionEntryQuery>,
 ) -> ApiResult<PartitionDetails> {
     let engine = Arc::clone(&state.engine);
     let details = run_blocking(move || {
-        engine
-            .inspect_partition_details(&name, &part)
-            .map_err(ApiError::from)
+        if query.use_exact() {
+            engine.inspect_partition_entry_details(&name, &part, query.in_output)
+        } else {
+            engine.inspect_partition_details(&name, &part)
+        }
+        .map_err(ApiError::from)
     })
     .await?;
     Ok(Json(details))
@@ -867,12 +918,16 @@ async fn partition_details(
 async fn delete_partition(
     State(state): State<AppState>,
     AxumPath((name, part)): AxumPath<(String, String)>,
+    ApiQuery(query): ApiQuery<PartitionEntryQuery>,
 ) -> ApiResult<OkResponse> {
     let engine = Arc::clone(&state.engine);
     run_blocking(move || {
-        engine
-            .delete_partition(&name, &part)
-            .map_err(ApiError::from)
+        if query.use_exact() {
+            engine.delete_partition_entry(&name, &part, query.in_output)
+        } else {
+            engine.delete_partition(&name, &part)
+        }
+        .map_err(ApiError::from)
     })
     .await?;
     Ok(Json(OkResponse { ok: true }))
@@ -1227,7 +1282,7 @@ async fn tool_mpk_inspect(
             .map(|e| MpkInspectEntry {
                 name: e.path,
                 size_bytes: e.size,
-                compressed_bytes: e.size,
+                compressed_bytes: e.compressed_size,
             })
             .collect::<Vec<_>>())
     })
@@ -1259,10 +1314,15 @@ async fn cancel_job(
 async fn handle_mcp(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<serde_json::Value>,
-) -> ApiResult<serde_json::Value> {
+) -> Result<Response, ApiError> {
     let engine = Arc::clone(&state.engine);
-    let resp = run_blocking(move || Ok(engine.handle_mcp(&body))).await?;
-    Ok(Json(resp))
+    let resp =
+        run_blocking(move || Ok(ck_engine::mcp::handle_mcp_request_optional(&engine, &body)))
+            .await?;
+    match resp {
+        Some(value) => Ok(Json(value).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn ws_events(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -1291,6 +1351,19 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!("WebSocket event subscriber lagged by {skipped} events");
+                        match serde_json::to_string(&WsResyncEvent {
+                            kind: "resync",
+                            skipped,
+                        }) {
+                            Ok(payload) => {
+                                if ws_tx.send(Message::Text(payload.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("failed to serialize resync event: {err}");
+                            }
+                        }
                     }
                     Err(RecvError::Closed) => {
                         break;

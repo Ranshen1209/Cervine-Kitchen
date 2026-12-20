@@ -188,12 +188,27 @@ fn scan(
     Ok(info)
 }
 
-/// Inspect structure and sizes without reading RAW chunk bodies.
+// CRC chunks may first appear at the end of a sparse file. Keep indexing
+// lazy for images without checksums and verify only those that declare one.
+fn scan_index(
+    input: &mut BufReader<File>,
+    sink: &dyn ProgressSink,
+    mut visit: impl FnMut(Segment) -> CkResult<()>,
+) -> CkResult<SparseInfo> {
+    let info = scan(input, sink, |_, seg, _| visit(seg))?;
+    if info.header.image_checksum != 0 || info.crc32_chunks != 0 {
+        input.rewind()?;
+        expand(input, sink, &mut vec![0; BUFFER], None, |_, _| Ok(()))?;
+    }
+    Ok(info)
+}
+
+/// Inspect structure and sizes, verifying any declared CRC32 checksums.
 pub fn inspect_sparse(path: &Path) -> CkResult<SparseInfo> {
-    scan(
+    scan_index(
         &mut BufReader::new(File::open(path)?),
         &NoopSink::new(),
-        |_, _, _| Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -212,8 +227,7 @@ fn fill(buf: &mut [u8], mut word: [u8; 4], offset: u64) {
     }
 }
 
-// A sparse super only needs a map of chunks. No data blocks are materialized
-// until a metadata slot or a selected logical range is requested.
+// A sparse super needs only a chunk map, never a temporary expanded image.
 pub(crate) struct Image {
     input: BufReader<File>,
     pub(crate) len: u64,
@@ -239,7 +253,7 @@ impl Image {
             });
         }
         let mut index = Vec::new();
-        let info = scan(&mut input, sink, |_, seg, _| {
+        let info = scan_index(&mut input, sink, |seg| {
             if seg.start < seg.end {
                 index.try_reserve(1).map_err(|_| overflow())?;
                 index.push(seg);
@@ -299,22 +313,71 @@ impl Image {
     }
 }
 
-// Combine powers of two so a multi-gigabyte hole takes logarithmic time.
-fn crc_zeros(crc: &mut Hasher, mut len: u64) {
-    if len == 0 {
-        return;
-    }
-    let mut zeros = Hasher::new();
-    zeros.update(&[0]);
-    while len > 0 {
-        if len & 1 != 0 {
-            crc.combine(&zeros);
+// Combine powers of two so multi-gigabyte holes and fills take logarithmic time.
+fn crc_repeat(crc: &mut Hasher, word: &[u8], mut count: u64) {
+    let mut run = Hasher::new();
+    run.update(word);
+    while count > 0 {
+        if count & 1 != 0 {
+            crc.combine(&run);
         }
-        len >>= 1;
-        if len > 0 {
-            zeros.combine(&zeros.clone());
+        count >>= 1;
+        if count > 0 {
+            run.combine(&run.clone());
         }
     }
+}
+
+// Decode and verify one independent sparse stream. Indexers omit the destination.
+fn expand(
+    input: &mut BufReader<File>,
+    sink: &dyn ProgressSink,
+    buf: &mut [u8],
+    mut output: Option<&mut File>,
+    progress: impl Fn(u64, u64) -> CkResult<()>,
+) -> CkResult<SparseInfo> {
+    let mut crc = Hasher::new();
+    let info = scan(input, sink, |file, seg, total| {
+        let mut remain = seg.end - seg.start;
+        match seg.data {
+            Data::Crc(value) => {
+                if crc.clone().finalize() != value {
+                    return Err(CkError::Integrity("sparse chunk CRC32".into()));
+                }
+            }
+            Data::Hole => {
+                crc_repeat(&mut crc, &[0], remain);
+                progress(seg.end, total)?;
+            }
+            Data::Fill(word) if output.is_none() => crc_repeat(&mut crc, &word, remain / 4),
+            Data::Raw(_) | Data::Fill(_) => {
+                if let Some(out) = &mut output {
+                    out.seek(SeekFrom::Start(seg.start))?;
+                }
+                if let Data::Fill(word) = seg.data {
+                    fill(&mut buf[..remain.min(BUFFER as u64) as usize], word, 0);
+                }
+                while remain > 0 {
+                    sink.check_canceled()?;
+                    let n = remain.min(BUFFER as u64) as usize;
+                    if matches!(seg.data, Data::Raw(_)) {
+                        file.read_exact(&mut buf[..n])?;
+                    }
+                    crc.update(&buf[..n]);
+                    if let Some(out) = &mut output {
+                        out.write_all(&buf[..n])?;
+                    }
+                    remain -= n as u64;
+                    progress(seg.end - remain, total)?;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if info.header.image_checksum != 0 && crc.finalize() != info.header.image_checksum {
+        return Err(CkError::Integrity("sparse image CRC32".into()));
+    }
+    Ok(info)
 }
 
 fn decode(paths: &[PathBuf], dst: &Path, sink: &dyn ProgressSink) -> CkResult<u64> {
@@ -327,7 +390,6 @@ fn decode(paths: &[PathBuf], dst: &Path, sink: &dyn ProgressSink) -> CkResult<u6
         let mut size = 0;
         let mut block_size = None;
         for (index, path) in paths.iter().enumerate() {
-            let mut crc = Hasher::new();
             let mut input = BufReader::new(File::open(path)?);
             let progress = |done: u64, total: u64| {
                 let frac = if total == 0 {
@@ -341,41 +403,7 @@ fn decode(paths: &[PathBuf], dst: &Path, sink: &dyn ProgressSink) -> CkResult<u6
                 );
                 sink.check_canceled()
             };
-            let info = scan(&mut input, sink, |file, seg, total| {
-                let mut remain = seg.end - seg.start;
-                match seg.data {
-                    Data::Crc(value) => {
-                        if crc.clone().finalize() != value {
-                            return Err(CkError::Integrity("sparse chunk CRC32".into()));
-                        }
-                    }
-                    Data::Hole => crc_zeros(&mut crc, remain),
-                    Data::Raw(_) | Data::Fill(_) => {
-                        out.seek(SeekFrom::Start(seg.start))?;
-                        if let Data::Fill(word) = seg.data {
-                            fill(&mut buf[..remain.min(BUFFER as u64) as usize], word, 0);
-                        }
-                        while remain > 0 {
-                            sink.check_canceled()?;
-                            let n = remain.min(BUFFER as u64) as usize;
-                            if matches!(seg.data, Data::Raw(_)) {
-                                file.read_exact(&mut buf[..n])?;
-                            }
-                            crc.update(&buf[..n]);
-                            out.write_all(&buf[..n])?;
-                            remain -= n as u64;
-                            progress(seg.end - remain, total)?;
-                        }
-                    }
-                }
-                if matches!(seg.data, Data::Hole) {
-                    progress(seg.end, total)?;
-                }
-                Ok(())
-            })?;
-            if info.header.image_checksum != 0 && crc.finalize() != info.header.image_checksum {
-                return Err(CkError::Integrity("sparse image CRC32".into()));
-            }
+            let info = expand(&mut input, sink, &mut buf, Some(out), progress)?;
             if block_size
                 .replace(info.header.block_size)
                 .is_some_and(|bs| bs != info.header.block_size)
@@ -630,7 +658,7 @@ mod tests {
         crc.update(b"prefix");
         let mut reference = crc.clone();
         for len in [0, 1, 4, 511, 4096, 65535, 1_048_577] {
-            crc_zeros(&mut crc, len);
+            crc_repeat(&mut crc, &[0], len);
             reference.update(&vec![0; len as usize]);
             assert_eq!(crc.clone().finalize(), reference.clone().finalize());
         }

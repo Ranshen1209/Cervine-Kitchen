@@ -10,7 +10,6 @@ const XIAOMI_HEAD_OFFSET_STD: usize = 0x4000;
 const XIAOMI_HEAD_OFFSET_ALT: usize = 4000;
 
 const GUOKE_MAGIC: &[u8] = b"###\x00|\x00\x00\x00LOGO_TABLE";
-const GUOKE_HEADER_SIZE: usize = 128;
 const GUOKE_DATA_OFFSET: usize = 8192;
 
 const SPLASH_MAGIC: &[u8; 8] = b"SPLASH!!";
@@ -257,7 +256,7 @@ pub fn unpack_guoke_logo(src: &Path, out_dir: &Path) -> CkResult<()> {
         ));
     }
     fs::create_dir_all(out_dir)?;
-    write_file_atomic(&out_dir.join("header"), &data[..GUOKE_HEADER_SIZE])?;
+    write_file_atomic(&out_dir.join("header"), &data[..GUOKE_DATA_OFFSET])?;
     write_file_atomic(&out_dir.join("image.jpg"), &data[GUOKE_DATA_OFFSET..])?;
     Ok(())
 }
@@ -453,22 +452,89 @@ fn encode_raw_bgr24(img: &RgbImage) -> Vec<u8> {
     out
 }
 
+struct SplashHeader {
+    width: u32,
+    height: u32,
+    is_encoded: u32,
+    blocks: u32,
+    payload_end: usize,
+}
+
+fn splash_header(data: &[u8], pos: usize) -> CkResult<SplashHeader> {
+    if !data
+        .get(pos..)
+        .is_some_and(|d| d.len() >= SPLASH_BLOCK_SIZE && d.starts_with(SPLASH_MAGIC))
+    {
+        return Err(CkError::invalid_format("splash", "missing SPLASH!! header"));
+    }
+    let width = read_u32_le(data, pos + 8, "splash", "width")?;
+    let height = read_u32_le(data, pos + 12, "splash", "height")?;
+    let is_encoded = read_u32_le(data, pos + 16, "splash", "type")?;
+    let blocks = read_u32_le(data, pos + 20, "splash", "blocks")?;
+
+    if width == 0 || height == 0 || width > MAX_SPLASH_DIM || height > MAX_SPLASH_DIM {
+        return Err(CkError::invalid_format(
+            "splash",
+            format!("invalid splash image dimensions {width}x{height}"),
+        ));
+    }
+
+    let payload_start = pos + SPLASH_BLOCK_SIZE;
+    let payload_size = if blocks > 0 {
+        (blocks as usize)
+            .checked_mul(SPLASH_BLOCK_SIZE)
+            .ok_or_else(|| CkError::invalid_format("splash", "payload size overflow"))?
+    } else if is_encoded == 0 {
+        let raw_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| CkError::invalid_format("splash", "raw size overflow"))?;
+        align_up(raw_bytes as u64, SPLASH_BLOCK_SIZE as u64) as usize
+    } else {
+        return Err(CkError::invalid_format(
+            "splash",
+            "encoded splash entry has zero block count",
+        ));
+    };
+
+    let payload_end = payload_start
+        .checked_add(payload_size)
+        .ok_or_else(|| CkError::invalid_format("splash", "payload end overflow"))?;
+    if payload_end > data.len() {
+        return Err(CkError::invalid_format(
+            "splash",
+            format!(
+                "truncated splash entry at {pos}: need {payload_end} bytes, file has {}",
+                data.len()
+            ),
+        ));
+    }
+
+    if is_encoded > 1 || (is_encoded == 0 && payload_size < width as usize * height as usize * 3) {
+        return Err(CkError::invalid_format(
+            "splash",
+            "invalid encoding or raw payload length",
+        ));
+    }
+    Ok(SplashHeader {
+        width,
+        height,
+        is_encoded,
+        blocks,
+        payload_end,
+    })
+}
+
 /// Unpack a Qualcomm `SPLASH!!` partition image into PNG files (`splash1.png`, `splash2.png`, ...)
 /// plus `splash_meta.json`.
 pub fn unpack_splash(src: &Path, out_dir: &Path) -> CkResult<usize> {
     let data = fs::read(src)?;
-    let preamble_len = if data.get(SPLASH_DEFAULT_PREAMBLE..SPLASH_DEFAULT_PREAMBLE + 8)
-        == Some(SPLASH_MAGIC.as_slice())
-    {
-        SPLASH_DEFAULT_PREAMBLE
-    } else if data.get(0..8) == Some(SPLASH_MAGIC.as_slice()) {
-        0
-    } else {
-        return Err(CkError::invalid_format(
-            "splash",
-            "SPLASH!! magic not found at offset 1024 or 0",
-        ));
-    };
+    let preamble_len = [0, SPLASH_DEFAULT_PREAMBLE]
+        .into_iter()
+        .find(|&offset| splash_header(&data, offset).is_ok())
+        .ok_or_else(|| {
+            CkError::invalid_format("splash", "no valid SPLASH!! header at offset 0 or 1024")
+        })?;
 
     fs::create_dir_all(out_dir)?;
 
@@ -480,49 +546,14 @@ pub fn unpack_splash(src: &Path, out_dir: &Path) -> CkResult<usize> {
         if data.get(pos..pos + 8) != Some(SPLASH_MAGIC.as_slice()) {
             break;
         }
-        let width = read_u32_le(&data, pos + 8, "splash", "width")?;
-        let height = read_u32_le(&data, pos + 12, "splash", "height")?;
-        let is_encoded = read_u32_le(&data, pos + 16, "splash", "type")?;
-        let blocks = read_u32_le(&data, pos + 20, "splash", "blocks")?;
-
-        if width == 0 || height == 0 || width > MAX_SPLASH_DIM || height > MAX_SPLASH_DIM {
-            return Err(CkError::invalid_format(
-                "splash",
-                format!("invalid splash image dimensions {width}x{height}"),
-            ));
-        }
-
+        let SplashHeader {
+            width,
+            height,
+            is_encoded,
+            blocks,
+            payload_end,
+        } = splash_header(&data, pos)?;
         let payload_start = pos + SPLASH_BLOCK_SIZE;
-        let payload_size = if blocks > 0 {
-            (blocks as usize)
-                .checked_mul(SPLASH_BLOCK_SIZE)
-                .ok_or_else(|| CkError::invalid_format("splash", "payload size overflow"))?
-        } else if is_encoded == 0 {
-            let raw_bytes = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(3))
-                .ok_or_else(|| CkError::invalid_format("splash", "raw size overflow"))?;
-            align_up(raw_bytes as u64, SPLASH_BLOCK_SIZE as u64) as usize
-        } else {
-            return Err(CkError::invalid_format(
-                "splash",
-                "encoded splash entry has zero block count",
-            ));
-        };
-
-        let payload_end = payload_start
-            .checked_add(payload_size)
-            .ok_or_else(|| CkError::invalid_format("splash", "payload end overflow"))?;
-        if payload_end > data.len() {
-            return Err(CkError::invalid_format(
-                "splash",
-                format!(
-                    "truncated splash entry {idx}: need {payload_end} bytes, file has {}",
-                    data.len()
-                ),
-            ));
-        }
-
         let payload = &data[payload_start..payload_end];
         let img = match is_encoded {
             0 => decode_raw_bgr24(payload, width, height)?,
@@ -724,7 +755,7 @@ mod tests {
     #[test]
     fn roundtrip_guoke_logo() {
         let tmp = TempDir::new().expect("tempdir");
-        let mut header = vec![0u8; GUOKE_HEADER_SIZE];
+        let mut header = vec![0xa5u8; GUOKE_DATA_OFFSET];
         header[..GUOKE_MAGIC.len()].copy_from_slice(GUOKE_MAGIC);
         let jpg_data = b"\xff\xd8\xff\xe0FAKE_GUOKE_JPEG_DATA\xff\xd9";
 
@@ -744,6 +775,24 @@ mod tests {
         let repacked = tmp.path().join("guoke_repacked.img");
         repack_guoke_logo(&out_dir, &repacked).expect("repack guoke");
         assert_eq!(fs::read(&repacked).expect("repacked"), raw);
+    }
+
+    #[test]
+    fn splash_prefers_valid_first_frame_at_zero() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("splash.img");
+        let mut raw = vec![0; 2048];
+        for pos in [0, 1024] {
+            raw[pos..pos + 8].copy_from_slice(SPLASH_MAGIC);
+            raw[pos + 8] = 1;
+            raw[pos + 12] = 1;
+            raw[pos + 20] = 1;
+        }
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(unpack_splash(&path, &dir.path().join("both")).unwrap(), 2);
+        raw[8] = 0;
+        fs::write(&path, raw).unwrap();
+        assert_eq!(unpack_splash(&path, &dir.path().join("one")).unwrap(), 1);
     }
 
     #[test]

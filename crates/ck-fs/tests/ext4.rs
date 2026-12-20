@@ -182,6 +182,25 @@ fn ext_tree_xattrs_links_and_resize() -> CkResult<()> {
 }
 
 #[test]
+fn sparse_super2_shrink_cannot_remove_backup_group() -> CkResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let img = tmp.path().join("sparse.img");
+    let sink = NoopSink::new();
+    fs::write(&img, fixture())?;
+    resize_ext4(&img, 700 * BS as u64, &sink)?;
+    let mut original = fs::read(&img)?;
+    d(&mut original, BS + 92, 8 | 0x0200);
+    d(&mut original, BS + 588, 1);
+    fs::write(&img, &original)?;
+    assert!(matches!(
+        resize_ext4(&img, 300 * BS as u64, &sink),
+        Err(ck_common::CkError::Unsupported(msg)) if msg.contains("sparse_super2")
+    ));
+    assert_eq!(fs::read(&img)?, original);
+    Ok(())
+}
+
+#[test]
 fn reject_used_tail_cancel_and_corrupt_offsets() -> CkResult<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

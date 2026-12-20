@@ -11,6 +11,72 @@ const FILL: u16 = 0xcac2;
 const HOLE: u16 = 0xcac3;
 const CRC: u16 = 0xcac4;
 
+// Reflected IEEE CRC32 over the expanded sparse stream, before OTA block padding.
+struct SparseCrc(u32);
+
+impl SparseCrc {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < table.len() {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb8_8320 };
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 >> 8) ^ Self::TABLE[(self.0 as u8 ^ b) as usize];
+        }
+    }
+
+    fn zeros(&mut self, mut len: u64) {
+        // Advance across arbitrarily large holes by squaring the one-byte
+        // zero-input transition. Each column is the result for one set bit.
+        fn apply(columns: &[u32; 32], mut value: u32) -> u32 {
+            let mut result = 0;
+            while value != 0 {
+                result ^= columns[value.trailing_zeros() as usize];
+                value &= value - 1;
+            }
+            result
+        }
+        static POWERS: std::sync::LazyLock<[[u32; 32]; 64]> = std::sync::LazyLock::new(|| {
+            let mut powers = [[0; 32]; 64];
+            powers[0] = std::array::from_fn(|i| {
+                let bit = 1u32 << i;
+                (bit >> 8) ^ SparseCrc::TABLE[bit as u8 as usize]
+            });
+            for i in 1..powers.len() {
+                let prev = powers[i - 1];
+                powers[i] = prev.map(|column| apply(&prev, column));
+            }
+            powers
+        });
+        while len != 0 {
+            self.0 = apply(&POWERS[len.trailing_zeros() as usize], self.0);
+            len &= len - 1;
+        }
+    }
+
+    fn verify(&self, expected: u32) -> CkResult<()> {
+        let actual = !self.0;
+        if actual != expected {
+            return Err(ck_common::CkError::Integrity(
+                "sparse CRC32 mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BlockMap {
     pub new: RangeSet,
@@ -26,6 +92,7 @@ enum Chunk {
 
 struct Blocks<'a> {
     map: BlockMap,
+    crc: Option<SparseCrc>,
     block: [u8; BLOCK as usize],
     used: usize,
     index: u64,
@@ -67,6 +134,9 @@ impl Blocks<'_> {
                         continue;
                     }
                 }
+                if let Some(crc) = &mut self.crc {
+                    crc.zeros(len / BLOCK * BLOCK);
+                }
                 self.index = end;
                 len %= BLOCK;
             } else {
@@ -88,6 +158,9 @@ impl Blocks<'_> {
                 }
             }
         }
+        if let Some(crc) = &mut self.crc {
+            crc.update(dest);
+        }
         *len -= count as u64;
         self.used += count;
         if self.used == BLOCK as usize {
@@ -107,6 +180,7 @@ pub(super) fn scan(
     let sparse = size >= 4 && input.read_u32::<Le>()? == MAGIC;
     let mut blocks = Blocks {
         map: BlockMap::default(),
+        crc: sparse.then_some(SparseCrc(!0)),
         block: [0; BLOCK as usize],
         used: 0,
         index: 0,
@@ -125,7 +199,7 @@ pub(super) fn scan(
         let block_size = u64::from(input.read_u32::<Le>()?);
         let total = block_size * u64::from(input.read_u32::<Le>()?);
         let count = input.read_u32::<Le>()?;
-        let _checksum = input.read_u32::<Le>()?;
+        let checksum = input.read_u32::<Le>()?;
         if major != 1
             || header < 28
             || chunk_header < 12
@@ -162,7 +236,10 @@ pub(super) fn scan(
                 FILL if body == 4 => Chunk::Fill(input.read_u32::<Le>()?.to_le_bytes()),
                 HOLE if body == 0 => Chunk::Hole,
                 CRC if body == 4 && len == 0 => {
-                    let _checksum = input.read_u32::<Le>()?;
+                    let expected = input.read_u32::<Le>()?;
+                    if let Some(crc) = &blocks.crc {
+                        crc.verify(expected)?;
+                    }
                     continue;
                 }
                 _ => return Err(invalid("unknown or inconsistent sparse chunk")),
@@ -171,6 +248,9 @@ pub(super) fn scan(
         }
         if remaining != 0 || pos != size {
             return Err(invalid("inconsistent sparse image length"));
+        }
+        if let Some(crc) = blocks.crc.as_ref().filter(|_| checksum != 0) {
+            crc.verify(checksum)?;
         }
     }
     if blocks.used != 0 {

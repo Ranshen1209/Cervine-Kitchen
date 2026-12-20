@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -16,6 +17,8 @@ API = 31
 LIB = "libck_android_ffi.so"
 DEST = MAIN / "jniLibs/arm64-v8a" / LIB
 KOTLIN = MAIN / "java/uniffi/ck_android_ffi/ck_android_ffi.kt"
+TARGET_RUSTFLAGS_ENV = "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"
+PAGE_SIZE_RUSTFLAGS = ("-C", "link-arg=-Wl,-z,max-page-size=16384")
 
 
 def find_toolchain() -> Path:
@@ -66,15 +69,32 @@ def verify_loads(headers: str) -> None:
         print(f"LOAD offset={offset:#x} vaddr={vaddr:#x} align={align:#x}", flush=True)
 
 
+def build_encoded_rustflags(env: dict[str, str]) -> str:
+    # Follow Cargo rustflags precedence while preserving \x1f token boundaries
+    # (so arguments containing spaces, such as "C:/Library Name/sdk", stay intact).
+    encoded = env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    rustflags = env.pop("RUSTFLAGS", None)
+    target_flags = env.pop(TARGET_RUSTFLAGS_ENV, None)
+    build_flags = env.pop("CARGO_BUILD_RUSTFLAGS", None)
+
+    if encoded is not None:
+        tokens = encoded.split("\x1f") if encoded else []
+    elif rustflags is not None:
+        tokens = shlex.split(rustflags)
+    else:
+        tokens = shlex.split(target_flags) if target_flags else []
+        if not tokens and build_flags:
+            tokens = shlex.split(build_flags)
+
+    tokens.extend(PAGE_SIZE_RUSTFLAGS)
+    return "\x1f".join(tokens)
+
+
 def main() -> None:
     folder = find_toolchain()
     print(f"NDK toolchain: {folder}", flush=True)
     env = os.environ.copy()
-    # Global flags override the target-specific Cargo setting. Preserve them.
-    flags = env.pop("CARGO_ENCODED_RUSTFLAGS", "").replace("\x1f", " ") or env.pop("RUSTFLAGS", "")
-    env.pop("RUSTFLAGS", None)
-    key = "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"
-    flags = flags or env.get(key, "")
+    encoded_rustflags = build_encoded_rustflags(env)
     cc = str(folder / compiler("clang"))
     env.update({
         # UniFFI 0.29 reads ELF .symtab. Strip only the copy packaged in the APK.
@@ -83,7 +103,9 @@ def main() -> None:
         "CXX_aarch64_linux_android": str(folder / compiler("clang++")),
         "AR_aarch64_linux_android": tool(folder, "ar"),
         "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": cc,
-        key: (flags + " -C link-arg=-Wl,-z,max-page-size=16384").strip(),
+        # With --target, CARGO_ENCODED_RUSTFLAGS applies only to the target build
+        # and takes top precedence over lower-tier Cargo rustflags settings.
+        "CARGO_ENCODED_RUSTFLAGS": encoded_rustflags,
     })
     metadata = subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT

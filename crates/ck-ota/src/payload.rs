@@ -15,7 +15,10 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 use tempfile::NamedTempFile;
 use wire::{fields, Value};
@@ -75,6 +78,13 @@ pub struct PayloadPartitionInfo {
     pub operation_count: usize,
     pub old_partition_info: Option<PartitionInfo>,
     pub new_partition_info: Option<PartitionInfo>,
+    pub hash_tree_data_extent: Option<Extent>,
+    pub hash_tree_extent: Option<Extent>,
+    pub hash_tree_algorithm: Option<String>,
+    pub hash_tree_salt: Option<Vec<u8>>,
+    pub fec_data_extent: Option<Extent>,
+    pub fec_extent: Option<Extent>,
+    pub fec_roots: Option<u32>,
     #[serde(skip)]
     pub operations: Vec<InstallOperation>,
 }
@@ -109,14 +119,29 @@ pub struct InstallOperation {
     pub src_sha256_hash: Option<[u8; 32]>,
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Extent {
     pub start_block: u64,
     pub num_blocks: u64,
 }
 
+enum ByteRange {
+    Data { start: u64, end: u64 },
+    Hole(u64),
+}
+
 impl Extent {
     fn parse(input: &[u8]) -> CkResult<Self> {
+        let e = Self::metadata(input)?;
+        if e.num_blocks == 0 {
+            return Err(invalid("empty extent"));
+        }
+        Ok(e)
+    }
+
+    // Optional verity metadata may explicitly describe an empty extent.
+    fn metadata(input: &[u8]) -> CkResult<Self> {
         let mut e = Self::default();
         fields(input, |id, v| {
             match id {
@@ -126,22 +151,25 @@ impl Extent {
             }
             Ok(())
         })?;
-        if e.num_blocks == 0 {
-            return Err(invalid("empty extent"));
-        }
         Ok(e)
     }
 
-    fn bounds(&self, block_size: u32) -> CkResult<(u64, u64)> {
+    fn bounds(&self, block_size: u32) -> CkResult<ByteRange> {
         let bytes = |b: u64| {
             b.checked_mul(u64::from(block_size))
                 .ok_or_else(|| invalid("extent size overflow"))
         };
+        if self.start_block == u64::MAX {
+            return Ok(ByteRange::Hole(bytes(self.num_blocks)?));
+        }
         let end = self
             .start_block
             .checked_add(self.num_blocks)
             .ok_or_else(|| invalid("extent end overflow"))?;
-        Ok((bytes(self.start_block)?, bytes(end)?))
+        Ok(ByteRange::Data {
+            start: bytes(self.start_block)?,
+            end: bytes(end)?,
+        })
     }
 }
 
@@ -228,6 +256,13 @@ fn partition(input: &[u8]) -> CkResult<PayloadPartitionInfo> {
             6 => p.old_partition_info = Some(partition_info(v.bytes()?)?),
             7 => p.new_partition_info = Some(partition_info(v.bytes()?)?),
             8 => p.operations.push(operation(v.bytes()?)?),
+            10 => p.hash_tree_data_extent = Some(Extent::metadata(v.bytes()?)?),
+            11 => p.hash_tree_extent = Some(Extent::metadata(v.bytes()?)?),
+            12 => p.hash_tree_algorithm = Some(v.string()?),
+            13 => p.hash_tree_salt = Some(v.bytes()?.to_vec()),
+            14 => p.fec_data_extent = Some(Extent::metadata(v.bytes()?)?),
+            15 => p.fec_extent = Some(Extent::metadata(v.bytes()?)?),
+            16 => p.fec_roots = Some(v.uint32()?),
             _ => (),
         }
         Ok(())
@@ -295,10 +330,14 @@ fn validate(p: &mut PayloadPartitionInfo, bs: u32, blob_len: u64) -> CkResult<()
             return Err(invalid("missing destination extents"));
         }
         for e in &op.dst_extents {
-            destinations.push(e.bounds(bs)?);
+            if let ByteRange::Data { start, end } = e.bounds(bs)? {
+                destinations.push((start, end));
+            }
         }
         for e in &op.src_extents {
-            let (_, end) = e.bounds(bs)?;
+            let ByteRange::Data { end, .. } = e.bounds(bs)? else {
+                continue;
+            };
             if p.old_partition_info
                 .as_ref()
                 .and_then(|i| i.size)
@@ -495,14 +534,21 @@ fn scatter(
 ) -> CkResult<()> {
     let mut buf = vec![0; BUFFER];
     for e in extents {
-        let (start, end) = e.bounds(bs)?;
-        output.seek(SeekFrom::Start(start))?;
-        let mut remaining = end - start;
+        let range = e.bounds(bs)?;
+        let mut remaining = match range {
+            ByteRange::Data { start, end } => {
+                output.seek(SeekFrom::Start(start))?;
+                end - start
+            }
+            ByteRange::Hole(len) => len,
+        };
         while remaining > 0 {
             sink.check_canceled()?;
             let n = remaining.min(BUFFER as u64) as usize;
             input.read_exact(&mut buf[..n])?;
-            output.write_all(&buf[..n])?;
+            if matches!(range, ByteRange::Data { .. }) {
+                output.write_all(&buf[..n])?;
+            }
             remaining -= n as u64;
         }
     }
@@ -550,26 +596,40 @@ impl<R: BufRead> Read for XzStreams<R> {
     }
 }
 
-struct SourceReader {
-    file: File,
-    ranges: std::vec::IntoIter<(u64, u64)>,
+struct SourceReader<'a> {
+    file: &'a Mutex<File>,
+    ranges: std::vec::IntoIter<ByteRange>,
+    offset: Option<u64>,
     remaining: u64,
 }
 
-impl Read for SourceReader {
+impl Read for SourceReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
-            let Some((a, b)) = self.ranges.next() else {
-                return Ok(0);
+            (self.offset, self.remaining) = match self.ranges.next() {
+                Some(ByteRange::Data { start, end }) => (Some(start), end - start),
+                Some(ByteRange::Hole(len)) => (None, len),
+                None => return Ok(0),
             };
-            self.file.seek(SeekFrom::Start(a))?;
-            self.remaining = b - a;
         }
         let limit = self.remaining.min(buf.len() as u64) as usize;
-        let n = self.file.read(&mut buf[..limit])?;
-        if n == 0 && limit != 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
+        let n = if let Some(offset) = &mut self.offset {
+            // Parallel operations share the same verified file, including its cursor.
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("source lock poisoned"))?;
+            file.seek(SeekFrom::Start(*offset))?;
+            let n = file.read(&mut buf[..limit])?;
+            if n == 0 && limit != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            *offset += n as u64;
+            n
+        } else {
+            buf[..limit].fill(0);
+            limit
+        };
         self.remaining -= n as u64;
         Ok(n)
     }
@@ -586,11 +646,58 @@ struct Extractor<'a> {
 }
 
 impl Extractor<'_> {
+    fn verify_image(&self, file: &mut File, expected: [u8; 32], context: &str) -> CkResult<()> {
+        let mut digest = Sha256::new();
+        let mut buf = vec![0; BUFFER];
+        file.rewind()?;
+        loop {
+            self.sink.check_canceled()?;
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        verify(digest, expected, context)
+    }
+
+    fn source(&self, p: &PayloadPartitionInfo) -> CkResult<Option<Mutex<File>>> {
+        if !p
+            .operations
+            .iter()
+            .any(|op| op.kind == OperationType::SourceCopy)
+        {
+            return Ok(None);
+        }
+        let dir = self.source_dir.ok_or_else(|| {
+            CkError::Unsupported(format!(
+                "{}: SOURCE_COPY requires an old partition image",
+                p.name
+            ))
+        })?;
+        let mut file = File::open(dir.join(format!("{}.img", p.name)))?;
+        if let Some(info) = p.old_partition_info.as_ref().filter(|_| self.verify_hash) {
+            if let Some(size) = info.size {
+                if file.metadata()?.len() != size {
+                    return Err(CkError::Integrity(format!(
+                        "{}: old partition size mismatch",
+                        p.name
+                    )));
+                }
+            }
+            if let Some(expected) = info.hash {
+                self.verify_image(&mut file, expected, &format!("{} old partition", p.name))?;
+            }
+        }
+        Ok(Some(Mutex::new(file)))
+    }
+
     fn apply(
         &self,
         op: &InstallOperation,
         p: &PayloadPartitionInfo,
         tmp: &NamedTempFile,
+        old: Option<&Mutex<File>>,
     ) -> CkResult<()> {
         use OperationType::*;
         self.sink.check_canceled()?;
@@ -613,19 +720,14 @@ impl Extractor<'_> {
                 )))
             }
             SourceCopy => {
-                let dir = self.source_dir.ok_or_else(|| {
-                    CkError::Unsupported(format!(
-                        "{}: SOURCE_COPY requires an old partition image",
-                        p.name
-                    ))
-                })?;
                 let ranges = op
                     .src_extents
                     .iter()
                     .map(|e| e.bounds(bs))
                     .collect::<CkResult<Vec<_>>>()?;
                 let source = SourceReader {
-                    file: File::open(dir.join(format!("{}.img", p.name)))?,
+                    file: old.ok_or_else(|| invalid("missing SOURCE_COPY image"))?,
+                    offset: None,
                     ranges: ranges.into_iter(),
                     remaining: 0,
                 };
@@ -687,10 +789,22 @@ impl Extractor<'_> {
 
     fn extract(&self, p: &PayloadPartitionInfo, target: &Path) -> CkResult<NamedTempFile> {
         self.sink.check_canceled()?;
+        for (kind, extent) in [
+            ("verity hash tree", p.hash_tree_extent),
+            ("FEC", p.fec_extent),
+        ] {
+            if extent.is_some_and(|e| e.num_blocks != 0) {
+                return Err(CkError::Unsupported(format!(
+                    "{}: {kind} reconstruction required",
+                    p.name
+                )));
+            }
+        }
+        let old = self.source(p)?;
         let mut tmp = staging_file(target)?;
         tmp.as_file().set_len(p.size)?;
         p.operations.par_iter().try_for_each(|op| -> CkResult<()> {
-            self.apply(op, p, &tmp)?;
+            self.apply(op, p, &tmp, old.as_ref())?;
             let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
             self.sink
                 .progress(Some(99.0 * done as f32 / self.total as f32), &p.name);
@@ -702,18 +816,7 @@ impl Extractor<'_> {
             .and_then(|i| i.hash)
             .filter(|_| self.verify_hash)
         {
-            let mut digest = Sha256::new();
-            let mut buf = vec![0; BUFFER];
-            tmp.rewind()?;
-            loop {
-                self.sink.check_canceled()?;
-                let n = tmp.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                digest.update(&buf[..n]);
-            }
-            verify(digest, expected, &p.name)?;
+            self.verify_image(tmp.as_file_mut(), expected, &p.name)?;
         }
         Ok(tmp)
     }

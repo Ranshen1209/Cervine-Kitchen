@@ -732,3 +732,301 @@ async fn static_dir_fallback_and_dev_cors() {
         Some("*")
     );
 }
+
+#[tokio::test]
+async fn exact_single_entry_partition_inspect_and_delete() {
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let state = AppState::new(Arc::clone(&engine), false, None, None);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    // Switch to split structure and create a project
+    let put_res = server
+        .put("/api/settings", json!({ "projectStructure": "split" }))
+        .await;
+    assert_eq!(put_res.status, 200);
+
+    let created = server
+        .post("/api/projects", json!({ "name": "split_demo" }))
+        .await;
+    assert_eq!(created.status, 200);
+
+    let work_dir = dir.path().join("work").join("split_demo");
+    let out_dir = work_dir.join("output");
+    let config_dir = work_dir.join("config");
+    fs::create_dir_all(work_dir.join("system")).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Distinct payloads: work/system.img (512B), output/system.img (2048B), work/system/dir (1024B)
+    let mut work_img = vec![0u8; 512];
+    work_img[0..4].copy_from_slice(b"AVB0");
+    fs::write(work_dir.join("system.img"), &work_img).unwrap();
+
+    let mut out_img = vec![0u8; 2048];
+    out_img[0..4].copy_from_slice(b"AVB0");
+    fs::write(out_dir.join("system.img"), &out_img).unwrap();
+
+    fs::write(work_dir.join("system").join("build.prop"), vec![b'x'; 1024]).unwrap();
+    fs::write(config_dir.join("system_fs_config"), "/ 0 0 0755\n").unwrap();
+    fs::write(
+        config_dir.join("system_file_contexts"),
+        "/ u:object_r:system_file:s0\n",
+    )
+    .unwrap();
+
+    // Inspect work/system.img specifically
+    let det_work = server
+        .get("/api/projects/split_demo/partitions/system.img/details?exact=true&inOutput=false")
+        .await;
+    assert_eq!(det_work.status, 200);
+    assert_eq!(det_work.json()["sizeBytes"], 512);
+
+    // Inspect output/system.img specifically
+    let det_out = server
+        .get("/api/projects/split_demo/partitions/system.img/details?exact=true&inOutput=true")
+        .await;
+    assert_eq!(det_out.status, 200);
+    assert_eq!(det_out.json()["sizeBytes"], 2048);
+
+    // Inspect unpacked work/system directory specifically
+    let det_dir = server
+        .get("/api/projects/split_demo/partitions/system/details?exact=true&inOutput=false")
+        .await;
+    assert_eq!(det_dir.status, 200);
+    let det_dir_json = det_dir.json();
+    assert_eq!(det_dir_json["sizeBytes"], 1024);
+    assert_eq!(det_dir_json["sections"][0]["title"], "Unpacked Directory");
+
+    // Exact delete work/system.img must NOT touch work/system/, output/system.img, or config/*
+    let del_work_img = server
+        .delete("/api/projects/split_demo/partitions/system.img?exact=true&inOutput=false")
+        .await;
+    assert_eq!(del_work_img.status, 200);
+    assert!(!work_dir.join("system.img").exists());
+    assert!(work_dir.join("system").is_dir());
+    assert!(out_dir.join("system.img").is_file());
+    assert!(config_dir.join("system_fs_config").is_file());
+    assert!(config_dir.join("system_file_contexts").is_file());
+
+    // Exact delete output/system.img must NOT touch work/system/ or config/*
+    let del_out_img = server
+        .delete("/api/projects/split_demo/partitions/system.img?exact=true&inOutput=true")
+        .await;
+    assert_eq!(del_out_img.status, 200);
+    assert!(!out_dir.join("system.img").exists());
+    assert!(work_dir.join("system").is_dir());
+    assert!(config_dir.join("system_fs_config").is_file());
+
+    // Whole-partition backwards-compatible delete without exact/inOutput removes dir & sidecars
+    let del_all = server
+        .delete("/api/projects/split_demo/partitions/system")
+        .await;
+    assert_eq!(del_all.status, 200);
+    assert!(!work_dir.join("system").exists());
+    assert!(!config_dir.join("system_fs_config").exists());
+    assert!(!config_dir.join("system_file_contexts").exists());
+}
+
+#[tokio::test]
+async fn mcp_notifications_return_204_no_content() {
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let state = AppState::new(Arc::clone(&engine), false, None, None);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    // JSON-RPC 2.0 notification (no "id") -> 204 No Content with empty body
+    let notif = server
+        .post(
+            "/api/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }),
+        )
+        .await;
+    assert_eq!(notif.status, 204);
+    assert!(
+        notif.body.is_empty(),
+        "expected empty body for 204 notification, got {:?}",
+        notif.text()
+    );
+
+    // Standard JSON-RPC request (with "id") still returns 200 JSON
+    let ping = server
+        .post(
+            "/api/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "ping-1",
+                "method": "ping"
+            }),
+        )
+        .await;
+    assert_eq!(ping.status, 200);
+    assert_eq!(ping.json()["id"], "ping-1");
+}
+
+#[tokio::test]
+async fn mpk_inspect_reports_real_compressed_bytes() {
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let state = AppState::new(Arc::clone(&engine), false, None, None);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    // Minimal valid deflated ZIP `.mpk` containing `payload.txt` (4096 bytes of 'A', compressed to 22 bytes)
+    const ZIP_MPK_BYTES: &[u8] = &[
+        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 3, 123, 148, 93, 64, 52, 166, 254, 22, 0, 0, 0, 0, 16, 0,
+        0, 11, 0, 0, 0, 112, 97, 121, 108, 111, 97, 100, 46, 116, 120, 116, 237, 193, 1, 13, 0, 0,
+        0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 224, 221, 0, 80, 75, 1, 2, 20, 0, 20,
+        0, 0, 0, 8, 0, 3, 123, 148, 93, 64, 52, 166, 254, 22, 0, 0, 0, 0, 16, 0, 0, 11, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 112, 97, 121, 108, 111, 97, 100, 46, 116, 120,
+        116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 57, 0, 0, 0, 63, 0, 0, 0, 0, 0,
+    ];
+    let mpk_path = dir.path().join("compressible.mpk");
+    fs::write(&mpk_path, ZIP_MPK_BYTES).unwrap();
+
+    let res = server
+        .post(
+            "/api/tools/mpk-inspect",
+            json!({ "path": mpk_path.display().to_string() }),
+        )
+        .await;
+    assert_eq!(res.status, 200);
+    let entries = res.json()["entries"].as_array().unwrap().clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "payload.txt");
+    assert_eq!(entries[0]["sizeBytes"], 4096);
+    assert_eq!(entries[0]["compressedBytes"], 22);
+}
+
+#[tokio::test]
+async fn trim_raw_preserves_zero_and_one_align_bytes() {
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let state = AppState::new(Arc::clone(&engine), false, None, None);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    let raw_path = dir.path().join("unaligned.img");
+    let mut raw_data = vec![0u8; 16 * 1024];
+    raw_data[0..1000].fill(0x5A);
+    fs::write(&raw_path, &raw_data).unwrap();
+
+    for (name, payload, expected_len) in [
+        ("zero", json!({ "alignBytes": 0 }), 1000u64),
+        ("one", json!({ "alignBytes": 1 }), 1000u64),
+        ("default", json!({}), 4096u64),
+    ] {
+        let out_path = dir.path().join(format!("trimmed_{name}.img"));
+        let mut body = payload;
+        body["inputPath"] = json!(raw_path.display().to_string());
+        body["outputPath"] = json!(out_path.display().to_string());
+
+        let launch = server.post("/api/tools/trim-raw", body).await;
+        assert_eq!(launch.status, 200);
+        let job_id = launch.json()["jobId"].as_str().unwrap().to_string();
+
+        // Wait for job completion via /api/jobs
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let jobs = server.get("/api/jobs").await;
+            assert_eq!(jobs.status, 200);
+            let done = jobs.json()["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["jobId"] == job_id)
+                .and_then(|j| j["status"].as_str())
+                .is_some_and(|s| s == "completed");
+            if done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for trim-raw ({name})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            fs::metadata(&out_path).unwrap().len(),
+            expected_len,
+            "unexpected trimmed length for case {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_lag_emits_resync_event() {
+    let dir = tempdir().unwrap();
+    let engine = new_test_engine(dir.path().to_path_buf());
+    let state = AppState::new(Arc::clone(&engine), false, None, None);
+    let server = TestServer::start(state, ServerOptions::default()).await;
+
+    let mut ws = TcpStream::connect(server.addr).await.unwrap();
+    let handshake = concat!(
+        "GET /ws/events HTTP/1.1\r\n",
+        "Host: 127.0.0.1\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(handshake.as_bytes()).await.unwrap();
+    ws.flush().await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !resp_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).await.unwrap();
+        resp_buf.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp_buf).starts_with("HTTP/1.1 101"));
+
+    // Wait until the WS handler has subscribed by receiving one probe event
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        engine
+            .jobs()
+            .emit_workspace_changed(Some("ws_probe".to_string()));
+        if let Ok(frame) =
+            tokio::time::timeout(Duration::from_millis(100), read_ws_text_frame(&mut ws)).await
+        {
+            let ev: Value = serde_json::from_str(&frame).unwrap();
+            if ev["type"] == "workspace_changed" && ev["project"] == "ws_probe" {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < probe_deadline,
+            "timed out waiting for WS probe event"
+        );
+    }
+
+    // Burst more than EVENT_BUS_CAPACITY (512) synchronously without yielding to force RecvError::Lagged
+    for i in 0..1024usize {
+        engine
+            .jobs()
+            .emit_workspace_changed(Some(format!("burst_{i}")));
+    }
+
+    let mut saw_resync = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_resync && tokio::time::Instant::now() < deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+            .await
+            .expect("timed out waiting for resync frame");
+        let ev: Value = serde_json::from_str(&frame).unwrap();
+        if ev["type"] == "resync" {
+            assert!(
+                ev["skipped"].as_u64().unwrap_or(0) > 0,
+                "expected skipped > 0 in resync event: {ev}"
+            );
+            saw_resync = true;
+        }
+    }
+    assert!(
+        saw_resync,
+        "expected WebSocket resync event after lag burst"
+    );
+}

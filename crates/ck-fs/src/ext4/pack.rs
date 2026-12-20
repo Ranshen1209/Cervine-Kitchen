@@ -2,7 +2,9 @@
 //! Allocate in increasing physical order so unused tail groups can be removed.
 use super::resize::{group_crc, sparse_backup, write_at};
 use super::*;
-use crate::fs_patch::{scan, security_attrs, validate_component, PackConfig, SecurityAttr, Source};
+use crate::fs_patch::{
+    scan, security_attrs, validate_component, Hardlinks, PackConfig, SecurityAttr, Source,
+};
 use ck_common::FsConfigEntry;
 use std::{
     collections::HashMap,
@@ -112,21 +114,12 @@ fn collect(
     )?;
     let mut nodes: Vec<Node> = Vec::with_capacity(sources.len());
     let mut dirs = HashMap::<String, (usize, usize)>::new();
-    for (i, s) in sources.into_iter().enumerate() {
+    let mut hardlinks = Hardlinks::default();
+    for s in sources {
         sink.check_canceled()?;
-        let (mut rule, label) = config.rule(&s, i == 0);
-        if i == 1 && !config.has_rule(&s.key) {
-            rule.mode = 0o700;
-        }
+        let i = hardlinks.index(&s, nodes.len())?;
         let ino = if i == 0 { 2 } else { i as u32 + 10 };
-        let link = s.link.or_else(|| rule.symlink_target.clone());
-        let kind = if s.dir {
-            DIR
-        } else if link.is_some() {
-            LINK
-        } else {
-            REG
-        };
+        let kind = s.kind();
         let parent = if let Some((key, name)) = s.key.rsplit_once('/') {
             let (idx, last) = dirs
                 .get_mut(key)
@@ -142,6 +135,15 @@ fn collect(
         } else {
             2
         };
+        if i < nodes.len() {
+            check(nodes[i].links < 65000, "too many EXT4 hardlinks")?;
+            nodes[i].links += 1;
+            continue;
+        }
+        let (mut rule, label) = config.rule(&s, i == 0);
+        if i == 1 && !config.has_rule(&s.key) {
+            rule.mode = 0o700;
+        }
         let (content, size) = if s.dir {
             let mut dir = Vec::new();
             let mut last = 0;
@@ -149,7 +151,7 @@ fn collect(
             dirent(&mut dir, &mut last, "..", parent, DIR)?;
             dirs.insert(s.key, (i, last));
             (Content::Directory(dir), BS)
-        } else if let Some(target) = link {
+        } else if let Some(target) = s.link {
             check(
                 !target.is_empty()
                     && target.len() < BS as usize

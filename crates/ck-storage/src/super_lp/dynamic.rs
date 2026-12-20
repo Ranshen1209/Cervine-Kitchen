@@ -83,6 +83,25 @@ impl fmt::Display for DynamicPartitionOp {
     }
 }
 
-pub fn generate_dynamic_partitions_op_list(ops: &[DynamicPartitionOp]) -> String {
-    ops.iter().map(|op| format!("{op}\n")).collect()
+pub fn generate_dynamic_partitions_op_list(ops: &[DynamicPartitionOp]) -> CkResult<String> {
+    use DynamicPartitionOp::*;
+    ops.iter()
+        .map(|op| {
+            let valid = match op {
+                RemoveAllGroups => true,
+                AddGroup { name, .. }
+                | ResizeGroup { name, .. }
+                | RemoveGroup { name }
+                | Resize { name, .. }
+                | Remove { name } => valid_name(name),
+                Add { name, group } | Move { name, group } => valid_name(name) && valid_name(group),
+            };
+            if !valid {
+                return Err(CkError::InvalidArgument(
+                    "invalid dynamic partition or group name".into(),
+                ));
+            }
+            Ok(format!("{op}\n"))
+        })
+        .collect()
 }

@@ -40,11 +40,11 @@ interface KitchenActions {
     fun packSuper(req: PackSuperRequestDto)
     fun packRomZip(req: PackZipRequestDto)
     fun patchMetadata(req: PatchMetadataRequestDto)
-    fun deletePartition(partName: String)
+    fun deletePartitionEntry(project: String, fileName: String, inOutput: Boolean)
     fun cancelActiveTask()
 
     // Partition Details & On-Device Workspace File Browser / Text Editor
-    suspend fun inspectPartitionDetails(partName: String): Result<PartitionDetailsDto>
+    suspend fun inspectPartitionEntryDetails(project: String, fileName: String, inOutput: Boolean): Result<PartitionDetailsDto>
     suspend fun listDirEntries(relPath: String): Result<List<WorkspaceDirEntryDto>>
     suspend fun readTextFile(relPath: String, maxBytes: Long = 512 * 1024L): Result<String>
     suspend fun writeTextFile(relPath: String, content: String): Result<Unit>

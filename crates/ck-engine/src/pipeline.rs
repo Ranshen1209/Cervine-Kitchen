@@ -8,16 +8,18 @@ use crate::project::{
     APK_BACKUP_DIR, CONFIG_DIR_NAME, OUTPUT_DIR_NAME,
 };
 use crate::settings::KitchenSettings;
+use ck_common::io_util::{persist_temp_file, temp_file_for};
 use ck_common::{
-    align_up, calc_dir_size, compress_file, decompress_file, detect_file_format, ensure_parent_dir,
-    human_bytes, is_host_junk_name, remove_dir_all_safe, sanitize_rel_path, to_long_path, CkError,
-    CkResult, CompressionAlgo, ImageFormat, ProgressSink,
+    align_up, calc_dir_size, compress_file, decompress_file, detect_file_format,
+    detect_format_with_name, ensure_parent_dir, human_bytes, is_host_junk_name,
+    remove_dir_all_safe, same_file_identity, sanitize_rel_path, to_long_path, CkError, CkResult,
+    CompressionAlgo, ImageFormat, ProgressSink,
 };
 use ck_fs::{
     extract_erofs, extract_ext4, extract_f2fs, inspect_erofs, inspect_ext4, inspect_f2fs,
     pack_erofs_builtin, pack_ext4_builtin, patch_file_contexts, patch_fs_config,
-    repair_windows_symlinks, resize_ext4, ErofsCompression, ErofsCompressionOptions,
-    ErofsPackOptions, Ext4PackOptions, PatchReport,
+    repair_windows_symlinks, ErofsCompression, ErofsCompressionOptions, ErofsPackOptions,
+    Ext4PackOptions, PatchReport,
 };
 use ck_media::{
     create_dtbo, dump_dtbo, repack_boot, repack_guoke_logo, repack_splash, repack_xiaomi_logo,
@@ -347,33 +349,34 @@ fn extract_zip_safe(
         sink.progress(Some(start_pct), &format!("Extracting {raw_name}"));
         last_reported_pct = start_pct;
 
-        let copy_result: CkResult<()> = (|| {
-            let mut out = File::create(&target)?;
-            loop {
-                sink.check_canceled()?;
-                let n = entry.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])?;
-                written_bytes = written_bytes.saturating_add(n as u64);
-                if total_bytes > 0 {
-                    let pct = ((written_bytes as f64 / total_bytes as f64) * 100.0)
-                        .clamp(0.0, 100.0) as f32;
-                    if (pct - last_reported_pct) >= 0.5 || written_bytes >= total_bytes {
-                        sink.progress(Some(pct), &format!("Extracting {raw_name}"));
-                        last_reported_pct = pct;
-                    }
+        let mut out = temp_file_for(&target)?;
+        let mut copied = 0u64;
+        loop {
+            sink.check_canceled()?;
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            copied += n as u64;
+            written_bytes = written_bytes.saturating_add(n as u64);
+            if total_bytes > 0 {
+                let pct =
+                    ((written_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                if (pct - last_reported_pct) >= 0.5 || written_bytes >= total_bytes {
+                    sink.progress(Some(pct), &format!("Extracting {raw_name}"));
+                    last_reported_pct = pct;
                 }
             }
-            out.flush()?;
-            Ok(())
-        })();
-
-        if let Err(err) = copy_result {
-            let _ = fs::remove_file(&target);
-            return Err(err);
         }
+        if copied != entry.size() {
+            return Err(CkError::Integrity(format!(
+                "ZIP entry size mismatch: {raw_name}"
+            )));
+        }
+        out.flush()?;
+        sink.check_canceled()?;
+        persist_temp_file(out, &target)?;
 
         extracted.push(target);
 
@@ -425,7 +428,7 @@ fn import_source_inner(
             .ok_or_else(|| CkError::InvalidPath(src.to_path_buf()))?,
     };
     let lower = file_name.to_ascii_lowercase();
-    let fmt = detect_file_format(src)?;
+    let fmt = detect_format_with_name(src, Some(&file_name))?;
 
     sink.info(&format!(
         "Importing {} (detected format: {})",
@@ -535,16 +538,18 @@ fn import_source_inner(
 
     // 5. Payload, Super, or single image/bin file -> copy into project work directory
     let dst = sanitize_rel_path(work_dir, &file_name)?;
-    let same_file = src
-        .canonicalize()
-        .ok()
-        .zip(dst.canonicalize().ok())
-        .is_some_and(|(a, b)| a == b);
-    if !same_file {
-        ensure_parent_dir(&dst)?;
-        fs::copy(src, &dst)?;
+    if !same_file_identity(src, &dst) {
+        copy_atomic(src, &dst, sink)?;
     }
     Ok(vec![dst])
+}
+
+fn copy_atomic(src: &Path, dst: &Path, sink: &dyn ProgressSink) -> CkResult<()> {
+    let mut staged = temp_file_for(dst)?;
+    copy_file_to_writer(src, &mut staged, &mut vec![0; 256 * 1024], sink)?;
+    staged.flush()?;
+    sink.check_canceled()?;
+    persist_temp_file(staged, dst)
 }
 
 fn collect_top_level_files(dir: &Path) -> Vec<PathBuf> {
@@ -637,14 +642,26 @@ fn find_file_with_format(
     None
 }
 
-fn resolve_unpack_target(work_dir: &Path, output_dir: &Path, spec: &str) -> CkResult<PathBuf> {
-    let valid = validate_partition_name(spec)?;
-    let dirs: Vec<&Path> = if output_dir != work_dir {
-        vec![work_dir, output_dir]
+fn split_location(spec: &str) -> CkResult<(Option<bool>, String)> {
+    let spec = spec.trim();
+    let (location, name) = if let Some(name) = spec.strip_prefix("out/") {
+        (Some(true), name)
+    } else if let Some(name) = spec.strip_prefix("work/") {
+        (Some(false), name)
     } else {
-        vec![work_dir]
+        (None, spec)
     };
+    Ok((location, validate_partition_name(name)?))
+}
 
+fn resolve_file(work_dir: &Path, output_dir: &Path, spec: &str, unpack: bool) -> CkResult<PathBuf> {
+    let (location, valid) = split_location(spec)?;
+    let dirs = match location {
+        Some(true) => vec![output_dir],
+        Some(false) => vec![work_dir],
+        None if unpack => vec![work_dir, output_dir],
+        None => vec![output_dir, work_dir],
+    };
     for dir in &dirs {
         let exact = dir.join(&valid);
         if exact.is_file() {
@@ -657,7 +674,9 @@ fn resolve_unpack_target(work_dir: &Path, output_dir: &Path, spec: &str) -> CkRe
         ".bin",
         ".new.dat.br",
         ".new.dat.xz",
+        ".new.dat.zst",
         ".new.dat",
+        ".img.xz",
         ".img.zst",
         ".zst",
         ".kdz",
@@ -667,7 +686,7 @@ fn resolve_unpack_target(work_dir: &Path, output_dir: &Path, spec: &str) -> CkRe
         ".mpk",
     ];
     for dir in &dirs {
-        for ext in EXTS {
+        for ext in if unpack { EXTS } else { &[".img"] } {
             let cand = dir.join(format!("{valid}{ext}"));
             if cand.is_file() {
                 return Ok(cand);
@@ -676,7 +695,7 @@ fn resolve_unpack_target(work_dir: &Path, output_dir: &Path, spec: &str) -> CkRe
     }
 
     Err(CkError::NotFound(format!(
-        "unpack target '{valid}' not found in project"
+        "file '{valid}' not found in project"
     )))
 }
 
@@ -713,60 +732,60 @@ pub fn unpack_partitions(
         .as_deref()
         .unwrap_or("auto")
         .to_ascii_lowercase();
-    let filter: Option<&[String]> = if req.partitions.is_empty() {
-        None
-    } else {
-        Some(req.partitions.as_slice())
+    let container: Option<(ImageFormat, &[&str])> = match source_kind.as_str() {
+        "payload" => Some((ImageFormat::Payload, &["payload.bin"])),
+        "super" => Some((ImageFormat::Super, &["super.img"])),
+        "update_app" => Some((ImageFormat::UpdateApp, &["UPDATE.APP", "update.app"])),
+        _ => None,
     };
-
-    match source_kind.as_str() {
-        "payload" => {
-            let payload_path =
-                find_file_with_format(&work_dir, ImageFormat::Payload, &["payload.bin"])
-                    .ok_or_else(|| CkError::NotFound("payload.bin not found in project".into()))?;
-            sink.info(&format!("Extracting payload: {}", payload_path.display()));
-            let outputs = extract_payload_partitions(&payload_path, &work_dir, filter, true, sink)?;
-            if req.delete_source {
-                let _ = fs::remove_file(&payload_path);
+    if let Some((format, names)) = container {
+        let mut inner = Vec::new();
+        let mut location = None;
+        for spec in &req.partitions {
+            let (prefix, name) = split_location(spec)?;
+            if let Some(out) = prefix {
+                if location.replace(out).is_some_and(|prev| prev != out) {
+                    return Err(CkError::InvalidArgument(
+                        "conflicting container locations".into(),
+                    ));
+                }
             }
-            return Ok(outputs);
-        }
-        "super" => {
-            let super_path = find_file_with_format(&work_dir, ImageFormat::Super, &["super.img"])
-                .or_else(|| {
-                    if output_dir != work_dir {
-                        find_file_with_format(&output_dir, ImageFormat::Super, &["super.img"])
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| CkError::NotFound("super.img not found in project".into()))?;
-            sink.info(&format!("Unpacking super image: {}", super_path.display()));
-            let outputs = unpack_super(&super_path, &work_dir, filter, sink)?;
-            if req.delete_source {
-                let _ = fs::remove_file(&super_path);
+            if !name.eq_ignore_ascii_case(&source_kind)
+                && !names.iter().any(|n| name.eq_ignore_ascii_case(n))
+            {
+                inner.push(name.strip_suffix(".img").unwrap_or(&name).to_owned());
             }
-            return Ok(outputs);
         }
-        "update_app" => {
-            let app_path = find_file_with_format(
-                &work_dir,
-                ImageFormat::UpdateApp,
-                &["UPDATE.APP", "update.app"],
-            )
-            .ok_or_else(|| CkError::NotFound("UPDATE.APP not found in project".into()))?;
-            sink.info(&format!("Extracting UPDATE.APP: {}", app_path.display()));
-            let outputs = extract_update_app(&app_path, &work_dir, filter, sink)?;
-            if req.delete_source {
-                let _ = fs::remove_file(&app_path);
+        let src = [(&work_dir, false), (&output_dir, true)]
+            .into_iter()
+            .filter(|(_, out)| location.is_none_or(|selected| selected == *out))
+            .find_map(|(dir, _)| find_file_with_format(dir, format, names))
+            .ok_or_else(|| CkError::NotFound(format!("{} not found in project", names[0])))?;
+        sink.info(&format!("Extracting {}", src.display()));
+        let filter = (!inner.is_empty()).then_some(inner.as_slice());
+        let outputs = match format {
+            ImageFormat::Payload => {
+                extract_payload_partitions(&src, &work_dir, filter, true, sink)?
             }
-            return Ok(outputs);
+            ImageFormat::Super => unpack_super(&src, &work_dir, filter, sink)?,
+            ImageFormat::UpdateApp => extract_update_app(&src, &work_dir, filter, sink)?,
+            _ => unreachable!(),
+        };
+        if outputs.is_empty() {
+            return Err(CkError::NotFound(format!(
+                "no matching partitions in {}",
+                src.display()
+            )));
         }
-        _ => {}
+        sink.check_canceled()?;
+        if req.delete_source {
+            remove_sources([src], &outputs);
+        }
+        return Ok(outputs);
     }
 
     // Auto / per-partition unpack
-    let targets: Vec<PathBuf> = if req.partitions.is_empty() {
+    let targets: Vec<CkResult<PathBuf>> = if req.partitions.is_empty() {
         collect_top_level_files(&work_dir)
             .into_iter()
             .filter(|p| {
@@ -776,13 +795,13 @@ pub fn unpack_partitions(
                     .unwrap_or_default();
                 !fname.starts_with('.') && !is_non_partition_metadata_file(&fname)
             })
+            .map(Ok)
             .collect()
     } else {
-        let mut resolved = Vec::with_capacity(req.partitions.len());
-        for spec in &req.partitions {
-            resolved.push(resolve_unpack_target(&work_dir, &output_dir, spec)?);
-        }
-        resolved
+        req.partitions
+            .iter()
+            .map(|spec| resolve_file(&work_dir, &output_dir, spec, true))
+            .collect()
     };
 
     if targets.is_empty() {
@@ -797,13 +816,13 @@ pub fn unpack_partitions(
 
     for (idx, src_path) in targets.into_iter().enumerate() {
         sink.check_canceled()?;
+        let src_path = src_path?;
+        let before = produced.len();
         let fname = src_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let part_name = derive_partition_name(&fname);
-        let lower = fname.to_ascii_lowercase();
-        let src_dir_parent = src_path.parent().unwrap_or(&work_dir);
 
         sink.info(&format!(
             "[{}/{}] Unpacking {} ({})",
@@ -813,80 +832,17 @@ pub fn unpack_partitions(
             fname
         ));
 
-        let mut current = src_path.clone();
-        let mut temp_files: Vec<PathBuf> = Vec::new();
-        let mut companion_to_delete: Vec<PathBuf> = Vec::new();
-
-        // Step A: unwrap outer compression / block-OTA / sparse layers
-        if lower.ends_with(".zst") || detect_file_format(&current)? == ImageFormat::Zstd {
-            let tmp_out = work_dir.join(format!(".{part_name}.zst_raw.tmp"));
-            decompress_file(CompressionAlgo::Zstd, &current, &tmp_out, sink)?;
-            temp_files.push(tmp_out.clone());
-            current = tmp_out;
-        }
-
-        let cur_lower = current
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if cur_lower.ends_with(".new.dat.xz") {
-            let tl = find_transfer_list(src_dir_parent, &part_name)?;
-            let tmp_dat = work_dir.join(format!(".{part_name}.new.dat.tmp"));
-            let tmp_img = work_dir.join(format!(".{part_name}.sdat_raw.tmp"));
-            decompress_file(CompressionAlgo::Xz, &current, &tmp_dat, sink)?;
-            sdat2img(&tl, &tmp_dat, &tmp_img, sink)?;
-            let _ = fs::remove_file(&tmp_dat);
-            temp_files.push(tmp_img.clone());
-            companion_to_delete.push(tl);
-            let patch = src_dir_parent.join(format!("{part_name}.patch.dat"));
-            if patch.is_file() {
-                companion_to_delete.push(patch);
-            }
-            current = tmp_img;
-        } else if cur_lower.ends_with(".new.dat.br") {
-            let tl = find_transfer_list(src_dir_parent, &part_name)?;
-            let tmp_img = work_dir.join(format!(".{part_name}.sdat_raw.tmp"));
-            sdat_br_to_img(&tl, &current, &tmp_img, sink)?;
-            temp_files.push(tmp_img.clone());
-            companion_to_delete.push(tl);
-            let patch = src_dir_parent.join(format!("{part_name}.patch.dat"));
-            if patch.is_file() {
-                companion_to_delete.push(patch);
-            }
-            current = tmp_img;
-        } else if cur_lower.ends_with(".new.dat") {
-            let tl = find_transfer_list(src_dir_parent, &part_name)?;
-            let tmp_img = work_dir.join(format!(".{part_name}.sdat_raw.tmp"));
-            sdat2img(&tl, &current, &tmp_img, sink)?;
-            temp_files.push(tmp_img.clone());
-            companion_to_delete.push(tl);
-            let patch = src_dir_parent.join(format!("{part_name}.patch.dat"));
-            if patch.is_file() {
-                companion_to_delete.push(patch);
-            }
-            current = tmp_img;
-        }
-
-        // Step B: detect inner format (handling sparse super directly without full expansion!)
-        let mut fmt = detect_file_format(&current)?;
+        let mut decoded = DecodedImage::open(&src_path, &work_dir, &part_name, "auto", sink)?;
+        let mut fmt = detect_file_format(&decoded.path)?;
         if fmt == ImageFormat::Sparse {
-            if inspect_super(&current).is_ok() {
-                let super_outs = unpack_super(&current, &work_dir, None, sink)?;
-                produced.extend(super_outs);
-                cleanup_temps(&temp_files);
-                if req.delete_source {
-                    let _ = fs::remove_file(&src_path);
-                }
-                continue;
+            if inspect_super(&decoded.path).is_ok() {
+                fmt = ImageFormat::Super;
+            } else {
+                decoded.expand_sparse(&work_dir, sink)?;
+                fmt = detect_file_format(&decoded.path)?;
             }
-            let tmp_raw = work_dir.join(format!(".{part_name}.unsparse.tmp"));
-            simg2img(&current, &tmp_raw, sink)?;
-            temp_files.push(tmp_raw.clone());
-            current = tmp_raw;
-            fmt = detect_file_format(&current)?;
         }
-
+        let current = decoded.path;
         let out_part_dir = work_dir.join(&part_name);
         let raw_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
 
@@ -961,10 +917,7 @@ pub fn unpack_partitions(
                         let code = toolchain.run_extract_erofs(&current, &out_part_dir, sink)?;
                         check_tool_exit("extract.erofs", code)?;
                     }
-                    Err(e) => {
-                        cleanup_temps(&temp_files);
-                        return Err(e);
-                    }
+                    Err(e) => return Err(e),
                 }
                 produced.push(out_part_dir);
             }
@@ -1121,17 +1074,16 @@ pub fn unpack_partitions(
             }
             other => {
                 // If an outer wrapper (zst/sdat/sparse) was unwrapped, keep the raw .img!
-                if current != src_path {
+                if let Some(temp) = decoded.staged {
                     let final_raw = work_dir.join(format!("{part_name}.img"));
-                    fs::rename(&current, &final_raw)?;
-                    temp_files.retain(|p| p != &current);
+                    sink.check_canceled()?;
+                    temp.persist(&final_raw).map_err(|err| err.error)?;
                     sink.info(&format!(
                         "Unwrapped {fname} into raw image {}",
                         final_raw.display()
                     ));
                     produced.push(final_raw);
                 } else {
-                    cleanup_temps(&temp_files);
                     return Err(CkError::Unsupported(format!(
                         "cannot unpack '{fname}' (detected format: {})",
                         other.as_str()
@@ -1140,24 +1092,32 @@ pub fn unpack_partitions(
             }
         }
 
-        cleanup_temps(&temp_files);
+        if produced.len() == before {
+            return Err(CkError::NotFound(format!(
+                "no partitions extracted from {fname}"
+            )));
+        }
+        save_parts_info(&config_dir, &parts_info)?;
+        sink.check_canceled()?;
         if req.delete_source {
-            let _ = fs::remove_file(&src_path);
-            for comp in companion_to_delete {
-                let _ = fs::remove_file(comp);
-            }
+            remove_sources(
+                std::iter::once(src_path).chain(decoded.companions),
+                &produced[before..],
+            );
         }
     }
 
-    save_parts_info(&config_dir, &parts_info)?;
     sink.progress(Some(100.0), "Unpack complete");
     Ok(produced)
 }
 
-fn cleanup_temps(paths: &[PathBuf]) {
-    for p in paths {
-        if p.exists() {
-            let _ = fs::remove_file(p);
+fn remove_sources(sources: impl IntoIterator<Item = PathBuf>, keep_set: &[PathBuf]) {
+    for src in sources {
+        if !keep_set
+            .iter()
+            .any(|output| src == *output || same_file_identity(&src, output))
+        {
+            let _ = fs::remove_file(src);
         }
     }
 }
@@ -1168,44 +1128,27 @@ fn detect_unpacked_kind(
     parts_info: &crate::project::PartsInfoMap,
     req: &PackRequest,
 ) -> String {
-    if req.fs_convert {
-        if let Some(target) = &req.target_fs {
-            if !target.trim().is_empty() {
-                return target.trim().to_ascii_lowercase();
-            }
+    let (detected, _) = crate::project::infer_dir_format(src_dir, parts_info, part_name);
+    let requested = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let original = if detected == "unknown" {
+        requested(&req.origin_fs)
+            .or_else(|| requested(&req.target_fs))
+            .unwrap_or_else(|| "erofs".into())
+    } else {
+        detected.to_ascii_lowercase()
+    };
+    if req.fs_convert && matches!(original.as_str(), "ext4" | "erofs" | "f2fs") {
+        if let Some(target) = requested(&req.target_fs) {
+            return target;
         }
     }
-    if let Some(rec) = parts_info.get(part_name) {
-        if let Some(fs_type) = &rec.fs_type {
-            return fs_type.to_ascii_lowercase();
-        }
-    }
-    if src_dir.join("boot_info.json").is_file() {
-        return "boot".to_string();
-    }
-    if src_dir.join("dtbo_info.json").is_file() {
-        return "dtbo".to_string();
-    }
-    if src_dir.join("guoke_meta.json").is_file() {
-        return "guoke_logo".to_string();
-    }
-    if src_dir.join("splash_meta.json").is_file() {
-        return "splash".to_string();
-    }
-    if src_dir.join("0.bmp").is_file() {
-        return "logo".to_string();
-    }
-    if let Some(target) = &req.target_fs {
-        if !target.trim().is_empty() {
-            return target.trim().to_ascii_lowercase();
-        }
-    }
-    if let Some(origin) = &req.origin_fs {
-        if !origin.trim().is_empty() {
-            return origin.trim().to_ascii_lowercase();
-        }
-    }
-    "erofs".to_string()
+    original
 }
 
 fn truncate_erofs_volume_name(name: &str) -> String {
@@ -1288,6 +1231,13 @@ pub fn pack_partitions(
         let file_contexts_path = config_dir.join(format!("{part_name}_file_contexts"));
         let is_fs_kind = matches!(kind.as_str(), "erofs" | "ext4" | "f2fs");
 
+        if kind == "f2fs" {
+            for tool in ["mkfs.f2fs", "sload.f2fs"] {
+                if toolchain.find_tool(tool).is_none() {
+                    return Err(CkError::NotFound(format!("F2FS packing requires {tool}")));
+                }
+            }
+        }
         if is_fs_kind {
             if req.patch_fs_config {
                 let rep = patch_fs_config(&src_dir, &fs_config_path, &part_name)?;
@@ -1424,22 +1374,6 @@ pub fn pack_partitions(
                         check_tool_exit("make_ext4fs", code)?;
                         already_sparse = sparse;
                     }
-                    "builtin_resize" => {
-                        let existing = if raw_img.is_file() {
-                            raw_img.clone()
-                        } else {
-                            let cand = work_dir.join(format!("{part_name}.img"));
-                            if cand.is_file() {
-                                fs::copy(&cand, &raw_img)?;
-                                raw_img.clone()
-                            } else {
-                                return Err(CkError::NotFound(format!(
-                                    "builtin_resize requires an existing {part_name}.img"
-                                )));
-                            }
-                        };
-                        resize_ext4(&existing, target_size, sink)?;
-                    }
                     "mke2fs" if has_external_mke2fs => {
                         let code = toolchain.run_mke2fs_e2fsdroid(
                             &src_dir,
@@ -1455,26 +1389,40 @@ pub fn pack_partitions(
                         check_tool_exit("mke2fs/e2fsdroid", code)?;
                     }
                     _ => {
-                        let opts = Ext4PackOptions {
-                            volume_name: Some(part_name.clone()),
+                        let mut opts = Ext4PackOptions {
+                            volume_name: None,
                             mount_point: mount_point.clone(),
                             block_size: 4096,
                             size_bytes: if req.ext4_keep_origin_size {
-                                origin_size
+                                origin_size.filter(|n| *n > 0 && *n % 4096 == 0)
                             } else {
                                 Some(target_size)
                             },
                             timestamp: req.utc_timestamp,
                             uuid: Some(*Uuid::new_v4().as_bytes()),
                         };
-                        let info = pack_ext4_builtin(
-                            &src_dir,
-                            &raw_img,
-                            &config_dir,
-                            &part_name,
-                            &opts,
-                            sink,
-                        )?;
+                        // builtin_resize must also rebuild the edited directory. Retry with
+                        // the builtin layout estimator when the original no longer fits.
+                        let build = |opts: &Ext4PackOptions| {
+                            pack_ext4_builtin(
+                                &src_dir,
+                                &raw_img,
+                                &config_dir,
+                                &part_name,
+                                opts,
+                                sink,
+                            )
+                        };
+                        let info = match build(&opts) {
+                            Err(CkError::InvalidFormat { .. })
+                                if req.ext4_keep_origin_size && opts.size_bytes.is_some() =>
+                            {
+                                sink.check_canceled()?;
+                                opts.size_bytes = None;
+                                build(&opts)?
+                            }
+                            result => result?,
+                        };
                         sink.info(&format!(
                             "Packed EXT4 {part_name} (builtin): {} blocks ({})",
                             info.blocks_count,
@@ -1490,9 +1438,10 @@ pub fn pack_partitions(
                 let fc_opt = file_contexts_path
                     .is_file()
                     .then_some(file_contexts_path.as_path());
+                let staged = temp_file_for(&raw_img)?.into_temp_path();
                 let code = toolchain.run_make_f2fs(
                     &src_dir,
-                    &raw_img,
+                    &staged,
                     &part_name,
                     &mount_point,
                     target_size,
@@ -1504,6 +1453,8 @@ pub fn pack_partitions(
                     sink,
                 )?;
                 check_tool_exit("mkfs.f2fs/sload.f2fs", code)?;
+                sink.check_canceled()?;
+                staged.persist(&raw_img).map_err(|err| err.error)?;
             }
             "boot" | "vendor_boot" => {
                 let info = repack_boot(&src_dir, &raw_img, sink)?;
@@ -1556,7 +1507,7 @@ pub fn pack_partitions(
             "" | "raw" => raw_img,
             "sparse" => {
                 if !already_sparse {
-                    let tmp_sparse = output_dir.join(format!(".{part_name}.sparse.tmp"));
+                    let tmp_sparse = temp_file_for(&raw_img)?.into_temp_path();
                     img2simg(
                         &raw_img,
                         &tmp_sparse,
@@ -1564,7 +1515,7 @@ pub fn pack_partitions(
                         DEFAULT_SPARSE_MAX_CHUNK,
                         sink,
                     )?;
-                    replace_file(&tmp_sparse, &raw_img)?;
+                    tmp_sparse.persist(&raw_img).map_err(|err| err.error)?;
                 }
                 raw_img
             }
@@ -1592,6 +1543,7 @@ pub fn pack_partitions(
             }
         };
 
+        sink.check_canceled()?;
         if req.remove_source_dir {
             let _ = remove_dir_all_safe(&src_dir);
         }
@@ -1603,12 +1555,88 @@ pub fn pack_partitions(
     Ok(outputs)
 }
 
-fn replace_file(src_tmp: &Path, dst: &Path) -> CkResult<()> {
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+// The original name determines SDAT membership even after outer decompression.
+// TempPath owns each intermediate so failures and cancellation also clean it up.
+struct DecodedImage {
+    path: PathBuf,
+    staged: Option<tempfile::TempPath>,
+    companions: Vec<PathBuf>,
+}
+
+impl DecodedImage {
+    fn stage(&mut self, temp: tempfile::TempPath) {
+        self.path = temp.to_path_buf();
+        self.staged = Some(temp);
     }
-    fs::rename(src_tmp, dst)?;
-    Ok(())
+
+    fn open(
+        src: &Path,
+        dir: &Path,
+        part: &str,
+        format: &str,
+        sink: &dyn ProgressSink,
+    ) -> CkResult<Self> {
+        let mut image = Self {
+            path: src.to_owned(),
+            staged: None,
+            companions: Vec::new(),
+        };
+        let format = if format == "auto" {
+            detect_convert_src_format(src)?
+        } else {
+            format.to_owned()
+        };
+        let lower = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let temp = || tempfile::NamedTempFile::new_in(dir).map(|file| file.into_temp_path());
+        let dat = match format.as_str() {
+            "zstd" | "xz" => {
+                let algo = if format == "xz" {
+                    CompressionAlgo::Xz
+                } else {
+                    CompressionAlgo::Zstd
+                };
+                let output = temp()?;
+                decompress_file(algo, src, &output, sink)?;
+                image.stage(output);
+                lower.ends_with(".new.dat.zst") || lower.ends_with(".new.dat.xz")
+            }
+            "dat" | "br" => true,
+            "raw" | "sparse" => false,
+            _ => {
+                return Err(CkError::InvalidArgument(format!(
+                    "unsupported srcFormat '{format}'"
+                )))
+            }
+        };
+        if dat {
+            let parent = src.parent().unwrap_or(dir);
+            let list = find_transfer_list(parent, part)?;
+            let output = temp()?;
+            if format == "br" {
+                sdat_br_to_img(&list, &image.path, &output, sink)?;
+            } else {
+                sdat2img(&list, &image.path, &output, sink)?;
+            }
+            image.stage(output);
+            image.companions.push(list);
+            let patch = parent.join(format!("{part}.patch.dat"));
+            if patch.is_file() {
+                image.companions.push(patch);
+            }
+        }
+        Ok(image)
+    }
+
+    fn expand_sparse(&mut self, dir: &Path, sink: &dyn ProgressSink) -> CkResult<()> {
+        let output = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+        simg2img(&self.path, &output, sink)?;
+        self.stage(output);
+        Ok(())
+    }
 }
 
 fn detect_convert_src_format(path: &Path) -> CkResult<String> {
@@ -1622,12 +1650,16 @@ fn detect_convert_src_format(path: &Path) -> CkResult<String> {
     if fname.ends_with(".new.dat") {
         return Ok("dat".into());
     }
+    if fname.ends_with(".xz") {
+        return Ok("xz".into());
+    }
     if fname.ends_with(".zst") {
         return Ok("zstd".into());
     }
     match detect_file_format(path)? {
         ImageFormat::Sparse => Ok("sparse".into()),
         ImageFormat::Zstd => Ok("zstd".into()),
+        ImageFormat::Xz => Ok("xz".into()),
         _ => Ok("raw".into()),
     }
 }
@@ -1661,11 +1693,12 @@ pub fn convert_images(
 
     let mut outputs = Vec::with_capacity(req.files.len());
     let total = req.files.len();
+    let mut keep_set = Vec::new();
+    let mut sources = Vec::new();
 
     for (idx, file_spec) in req.files.iter().enumerate() {
         sink.check_canceled()?;
-        let src_path = resolve_project_file(&work_dir, &output_dir, file_spec)?;
-        let src_parent = src_path.parent().unwrap_or(&work_dir);
+        let src_path = resolve_file(&work_dir, &output_dir, file_spec, false)?;
         let fname = src_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1689,70 +1722,30 @@ pub fn convert_images(
             dst_fmt
         ));
 
-        let mut temp_files: Vec<PathBuf> = Vec::new();
-        let mut companion_sources: Vec<PathBuf> = Vec::new();
-
-        // Step 1: obtain raw image path
-        let raw_path = match src_fmt.as_str() {
-            "raw" => src_path.clone(),
-            "sparse" => {
-                let tmp = output_dir.join(format!(".{part_name}.conv_raw.tmp"));
-                simg2img(&src_path, &tmp, sink)?;
-                temp_files.push(tmp.clone());
-                tmp
-            }
-            "dat" => {
-                let tl = find_transfer_list(src_parent, &part_name)?;
-                let tmp = output_dir.join(format!(".{part_name}.conv_raw.tmp"));
-                sdat2img(&tl, &src_path, &tmp, sink)?;
-                temp_files.push(tmp.clone());
-                companion_sources.push(tl);
-                let patch = src_parent.join(format!("{part_name}.patch.dat"));
-                if patch.is_file() {
-                    companion_sources.push(patch);
-                }
-                tmp
-            }
-            "br" => {
-                let tl = find_transfer_list(src_parent, &part_name)?;
-                let tmp = output_dir.join(format!(".{part_name}.conv_raw.tmp"));
-                sdat_br_to_img(&tl, &src_path, &tmp, sink)?;
-                temp_files.push(tmp.clone());
-                companion_sources.push(tl);
-                let patch = src_parent.join(format!("{part_name}.patch.dat"));
-                if patch.is_file() {
-                    companion_sources.push(patch);
-                }
-                tmp
-            }
-            "zstd" => {
-                let tmp = output_dir.join(format!(".{part_name}.conv_raw.tmp"));
-                decompress_file(CompressionAlgo::Zstd, &src_path, &tmp, sink)?;
-                temp_files.push(tmp.clone());
-                tmp
-            }
-            other => {
-                return Err(CkError::InvalidArgument(format!(
-                    "unsupported srcFormat '{other}'"
-                )));
-            }
-        };
+        let mut decoded = DecodedImage::open(&src_path, &output_dir, &part_name, &src_fmt, sink)?;
+        if src_fmt == "sparse"
+            || (decoded.staged.is_some()
+                && detect_file_format(&decoded.path)? == ImageFormat::Sparse)
+        {
+            decoded.expand_sparse(&output_dir, sink)?;
+        }
+        let raw_path = decoded.path;
+        sink.check_canceled()?;
 
         // Step 2: encode raw -> dst_fmt
         let final_out = match dst_fmt.as_str() {
             "raw" => {
                 let target = output_dir.join(format!("{part_name}.img"));
-                if raw_path != src_path {
-                    replace_file(&raw_path, &target)?;
-                    temp_files.retain(|p| p != &raw_path);
-                } else if target != src_path {
-                    fs::copy(&raw_path, &target)?;
+                if let Some(temp) = decoded.staged {
+                    temp.persist(&target).map_err(|err| err.error)?;
+                } else if !same_file_identity(&raw_path, &target) {
+                    copy_atomic(&raw_path, &target, sink)?;
                 }
                 target
             }
             "sparse" => {
                 let target = output_dir.join(format!("{part_name}.img"));
-                let tmp_sparse = output_dir.join(format!(".{part_name}.conv_sparse.tmp"));
+                let tmp_sparse = temp_file_for(&target)?.into_temp_path();
                 img2simg(
                     &raw_path,
                     &tmp_sparse,
@@ -1760,11 +1753,12 @@ pub fn convert_images(
                     DEFAULT_SPARSE_MAX_CHUNK,
                     sink,
                 )?;
-                replace_file(&tmp_sparse, &target)?;
+                tmp_sparse.persist(&target).map_err(|err| err.error)?;
                 target
             }
             "dat" => {
                 let res = img2sdat(&raw_path, &output_dir, &part_name, req.dat_version, sink)?;
+                keep_set.extend([res.transfer_list, res.patch_dat]);
                 res.new_dat
             }
             "br" => {
@@ -1776,6 +1770,7 @@ pub fn convert_images(
                     req.brotli_quality,
                     sink,
                 )?;
+                keep_set.extend([res.transfer_list, res.patch_dat]);
                 res.new_dat
             }
             "zstd" => {
@@ -1792,55 +1787,18 @@ pub fn convert_images(
             _ => unreachable!(),
         };
 
-        cleanup_temps(&temp_files);
-
-        if req.delete_source {
-            let same_dest = src_path
-                .canonicalize()
-                .ok()
-                .zip(final_out.canonicalize().ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same_dest {
-                let _ = fs::remove_file(&src_path);
-                for comp in companion_sources {
-                    let _ = fs::remove_file(comp);
-                }
-            }
-        }
-
+        keep_set.push(final_out.clone());
+        sources.push(src_path);
+        sources.extend(decoded.companions);
         outputs.push(final_out);
     }
 
+    sink.check_canceled()?;
+    if req.delete_source {
+        remove_sources(sources, &keep_set);
+    }
     sink.progress(Some(100.0), "Conversion complete");
     Ok(outputs)
-}
-
-fn resolve_project_file(work_dir: &Path, output_dir: &Path, spec: &str) -> CkResult<PathBuf> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err(CkError::InvalidArgument("empty file path".into()));
-    }
-    let valid = validate_partition_name(trimmed)?;
-    let dirs: Vec<&Path> = if output_dir != work_dir {
-        vec![output_dir, work_dir]
-    } else {
-        vec![work_dir]
-    };
-    for dir in &dirs {
-        let p = dir.join(&valid);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    for dir in &dirs {
-        let p = dir.join(format!("{valid}.img"));
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    Err(CkError::NotFound(format!(
-        "file '{valid}' not found in project"
-    )))
 }
 
 pub fn pack_super(
@@ -1878,7 +1836,7 @@ pub fn pack_super(
     let mut min_required = ONE_MIB; // 1 MiB metadata prefix
 
     for raw in &req.partitions {
-        let img_path = resolve_project_file(&work_dir, &output_dir, raw)?;
+        let img_path = resolve_file(&work_dir, &output_dir, raw, false)?;
         let fname = img_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1934,9 +1892,8 @@ pub fn pack_super(
     let info = storage_pack_super(&config, sink)?;
 
     if req.delete_source {
-        let out_canon = out_path.canonicalize().ok();
         for (_, src) in &part_pairs {
-            if src.canonicalize().ok() != out_canon {
+            if !same_file_identity(src, &out_path) {
                 let _ = fs::remove_file(src);
             }
         }
@@ -1945,52 +1902,160 @@ pub fn pack_super(
     Ok(info)
 }
 
-fn generate_hybrid_update_binary(
-    device_code: Option<&str>,
-    flash_entries: &[(String, String, bool)], // (part_name, zip_entry, is_zstd)
-) -> String {
+const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
+const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
+const OTA_METADATA: &str = "META-INF/com/android/metadata";
+
+struct FlashEntry {
+    part: String,
+    entry: String,
+    raw_size: u64,
+    compressed: bool,
+}
+
+fn check_script_name(name: &str) -> CkResult<()> {
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(CkError::InvalidArgument(format!(
+            "unsafe flash script identifier: {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn recovery_script(device: Option<&str>, entries: &[FlashEntry]) -> String {
     let mut script = String::from(
-        "#!/sbin/sh\n\
-         # Generated by Cervine Kitchen (Hybrid ROM Flasher)\n\
-         OUTFD=$2\n\
-         ZIPFILE=$3\n\
-         ui_print() { echo \"ui_print $1\" >&$OUTFD; echo \"ui_print\" >&$OUTFD; }\n\
-         abort() { ui_print \"! $1\"; exit 1; }\n\n",
-    );
+        r#"#!/sbin/sh
+OUTFD=$2
+ZIPFILE=$3
+ui_print() { echo "ui_print $1" >&$OUTFD; echo "ui_print" >&$OUTFD; }
+abort() { ui_print "! $1"; exit 1; }
+STATUS=$(mktemp -d /tmp/ck-flash.XXXXXX) || abort "Cannot create status directory"
+trap 'rm -rf "$STATUS"' EXIT
+trap 'exit 1' HUP INT TERM
+SLOT=$(getprop ro.boot.slot_suffix)
+BYNAME=/dev/block/bootdevice/by-name
+[ -d "$BYNAME" ] || BYNAME=/dev/block/by-name
 
-    if let Some(dev) = device_code.map(str::trim).filter(|s| !s.is_empty()) {
+# POSIX pipelines report only the final command. Require success markers
+# from both producers on the verification pass and on the write pass.
+stream() {
+    rm -f "$STATUS/unzip" "$STATUS/zstd" || return 1
+    if [ "$CODEC" = zstd ]; then
+        { unzip -p "$ZIPFILE" "$ENTRY" && : > "$STATUS/unzip"; } |
+        { zstd -dc && : > "$STATUS/zstd"; } |
+        "$@" || return 1
+        [ -f "$STATUS/zstd" ] || return 1
+    else
+        { unzip -p "$ZIPFILE" "$ENTRY" && : > "$STATUS/unzip"; } |
+        "$@" || return 1
+    fi
+    [ -f "$STATUS/unzip" ]
+}
+flash() {
+    PART=$1 ENTRY=$2 CODEC=$3 SIZE=$4
+    TARGET="$BYNAME/$PART$SLOT"
+    [ -b "$TARGET" ] || TARGET="$BYNAME/$PART"
+    [ -b "$TARGET" ] || abort "Missing block device for $PART"
+    ui_print "Verifying $PART..."
+    ACTUAL=$(stream wc -c) || abort "Cannot decode $PART"
+    [ "$ACTUAL" -eq "$SIZE" ] || abort "Wrong image size for $PART"
+    ui_print "Flashing $PART..."
+    stream dd of="$TARGET" bs=4M conv=fsync || abort "Failed flashing $PART"
+}
+"#,
+    );
+    if let Some(dev) = device {
         script.push_str(&format!(
-            "DEVICE=$(getprop ro.product.device)\n\
-             [ \"$DEVICE\" = \"{dev}\" ] || abort \"Device mismatch: expected {dev}, got $DEVICE\"\n\n"
+            "[ \"$(getprop ro.product.device)\" = \"{dev}\" ] || abort \"Expected {dev}\"\n"
         ));
     }
-
-    script.push_str(
-        "SLOT=$(getprop ro.boot.slot_suffix)\n\
-         BYNAME=\"/dev/block/bootdevice/by-name\"\n\
-         [ -d \"$BYNAME\" ] || BYNAME=\"/dev/block/by-name\"\n\
-         ui_print \"Flashing Cervine Kitchen Hybrid ROM...\"\n\n",
-    );
-
-    for (part, entry, is_zstd) in flash_entries {
+    for image in entries {
+        let codec = if image.compressed { "zstd" } else { "raw" };
         script.push_str(&format!(
-            "TARGET=\"$BYNAME/{part}$SLOT\"\n\
-             [ -e \"$TARGET\" ] || TARGET=\"$BYNAME/{part}\"\n\
-             ui_print \"Flashing {part}...\"\n"
+            "flash {} {} {codec} {}\n",
+            image.part, image.entry, image.raw_size
         ));
-        if *is_zstd {
-            script.push_str(&format!(
-                "unzip -p \"$ZIPFILE\" \"{entry}\" | zstd -dc | dd of=\"$TARGET\" bs=4M || abort \"Failed flashing {part}\"\n\n"
-            ));
-        } else {
-            script.push_str(&format!(
-                "unzip -p \"$ZIPFILE\" \"{entry}\" | dd of=\"$TARGET\" bs=4M || abort \"Failed flashing {part}\"\n\n"
-            ));
-        }
     }
-
     script.push_str("ui_print \"Done!\"\nexit 0\n");
     script
+}
+
+fn fastboot_scripts(entries: &[FlashEntry]) -> (String, String) {
+    let mut sh = String::from(
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+tmp=$(mktemp -d ./ck-flash.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+"#,
+    );
+    let mut bat = String::from(
+        r#"@echo off
+setlocal
+cd /d "%~dp0" || exit /b 1
+set "stage=%TEMP%\ck-flash-%RANDOM%-%RANDOM%"
+mkdir "%stage%" || exit /b 1
+"#,
+    );
+    for image in entries {
+        let FlashEntry { part, entry, .. } = image;
+        if image.compressed {
+            sh.push_str(&format!("zstd -dc \"{entry}\" > \"$tmp/image.img\"\nfastboot flash {part} \"$tmp/image.img\"\n"));
+            bat.push_str(&format!("zstd -dc \"{entry}\" > \"%stage%\\image.img\" || goto fail\nfastboot flash {part} \"%stage%\\image.img\" || goto fail\n"));
+        } else {
+            sh.push_str(&format!("fastboot flash {part} \"{entry}\"\n"));
+            bat.push_str(&format!("fastboot flash {part} \"{entry}\" || goto fail\n"));
+        }
+    }
+    bat.push_str("rmdir /s /q \"%stage%\"\nexit /b 0\n:fail\nrmdir /s /q \"%stage%\"\nexit /b 1\n");
+    (sh, bat.replace('\n', "\r\n"))
+}
+
+fn zip_options(method: CompressionMethod, size: u64, name: &str) -> SimpleFileOptions {
+    let permissions = if name == UPDATE_BINARY || name.ends_with(".sh") {
+        0o755
+    } else {
+        0o644
+    };
+    SimpleFileOptions::default()
+        .compression_method(method)
+        .large_file(size >= u64::from(u32::MAX))
+        .unix_permissions(permissions)
+}
+
+fn zip_add_file(
+    zip: &mut ZipWriter<tempfile::NamedTempFile>,
+    path: &Path,
+    name: &str,
+    buf: &mut [u8],
+    sink: &dyn ProgressSink,
+) -> CkResult<()> {
+    let method = if should_store_uncompressed(Path::new(name)) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    let options = zip_options(method, path.metadata()?.len(), name);
+    zip.start_file(name, options)
+        .map_err(|e| CkError::Other(format!("zip entry {name}: {e}")))?;
+    copy_file_to_writer(path, zip, buf, sink)
+}
+
+fn zip_add_text(
+    zip: &mut ZipWriter<tempfile::NamedTempFile>,
+    name: &str,
+    text: &str,
+) -> CkResult<()> {
+    let options = zip_options(CompressionMethod::Deflated, text.len() as u64, name);
+    zip.start_file(name, options)
+        .map_err(|e| CkError::Other(format!("zip entry {name}: {e}")))?;
+    zip.write_all(text.as_bytes())?;
+    Ok(())
 }
 
 fn should_store_uncompressed(path: &Path) -> bool {
@@ -2076,6 +2141,29 @@ pub fn pack_rom_zip(
     ensure_parent_dir(&zip_path)?;
 
     let mut raw_files = Vec::new();
+    // A split project can have an installer in work/ and packed images in output/.
+    let has_installer =
+        |root: &Path| root.join(UPDATE_BINARY).is_file() || root.join(UPDATER_SCRIPT).is_file();
+    let meta_root = if has_installer(&output_dir)
+        || (!has_installer(&work_dir) && output_dir.join("META-INF").is_dir())
+    {
+        &output_dir
+    } else {
+        &work_dir
+    };
+    let meta_dir = meta_root.join("META-INF");
+    if !req.hybrid_mode && meta_dir.is_dir() {
+        for entry in WalkDir::new(&meta_dir).follow_links(false) {
+            sink.check_canceled()?;
+            let entry = entry.map_err(|err| CkError::Other(err.to_string()))?;
+            if entry.file_type().is_file()
+                && !is_host_junk_name(&entry.file_name().to_string_lossy())
+                && !same_file_identity(entry.path(), &zip_path)
+            {
+                raw_files.push(entry.into_path());
+            }
+        }
+    }
     for entry in WalkDir::new(&output_dir)
         .follow_links(false)
         .into_iter()
@@ -2101,13 +2189,27 @@ pub fn pack_rom_zip(
             }
             true
         })
-        .filter_map(Result::ok)
     {
+        sink.check_canceled()?;
+        let entry = entry.map_err(|err| CkError::Other(err.to_string()))?;
         if !entry.file_type().is_file() {
             continue;
         }
         let p = entry.path();
-        if p == zip_path || should_exclude_from_rom_zip(p) {
+        if p == zip_path
+            || same_file_identity(p, &zip_path)
+            || should_exclude_from_rom_zip(p)
+            || (req.hybrid_mode
+                && entry.depth() == 1
+                && matches!(
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "flash_all.sh" | "flash_all.bat"
+                ))
+        {
             continue;
         }
         raw_files.push(p.to_path_buf());
@@ -2132,6 +2234,9 @@ pub fn pack_rom_zip(
     let mut files: Vec<PathBuf> = raw_files
         .into_iter()
         .filter(|p| {
+            if !req.hybrid_mode {
+                return true;
+            }
             let fname_lower = p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -2153,88 +2258,150 @@ pub fn pack_rom_zip(
     }
     files.sort();
 
-    let out_file = File::create(&zip_path)?;
-    let mut zip = ZipWriter::new(out_file);
-    let threshold_bytes = req.zstd_threshold_mb.unwrap_or(200) * ONE_MIB;
-    let total = files.len();
-    let mut hybrid_flash_entries: Vec<(String, String, bool)> = Vec::new();
+    let mut zip = ZipWriter::new(temp_file_for(&zip_path)?);
+    let threshold_bytes = req.zstd_threshold_mb.unwrap_or(200).saturating_mul(ONE_MIB);
+    let mut flash_entries = Vec::new();
     let mut buf = vec![0u8; 256 * 1024];
+    let generate_installer = req.hybrid_mode || !has_installer(meta_root);
+    let mut seen = HashSet::new();
 
-    for (idx, file_path) in files.iter().enumerate() {
+    for (idx, path) in files.iter().enumerate() {
         sink.check_canceled()?;
-        let rel = file_path
-            .strip_prefix(&output_dir)
-            .unwrap_or(file_path)
+        let root = if path.starts_with(&meta_dir) {
+            meta_root
+        } else {
+            &output_dir
+        };
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| CkError::InvalidPath(path.clone()))?
             .to_string_lossy()
             .replace('\\', "/");
-        let file_size = fs::metadata(file_path)?.len();
-        let lower_rel = rel.to_ascii_lowercase();
-
-        if req.hybrid_mode && lower_rel.ends_with(".img") && !rel.contains('/') {
-            let fname = file_path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel.clone());
-            let part_name = derive_partition_name(&fname);
-            if file_size > threshold_bytes {
-                let entry_name = format!("images/{fname}.zst");
-                sink.info(&format!(
-                    "Hybrid Zstd staging: {fname} ({}) -> {entry_name}",
-                    human_bytes(file_size)
-                ));
-                let tmp_zst = output_dir.join(format!(".{part_name}.hybrid_zst.tmp"));
-                compress_file(CompressionAlgo::Zstd, file_path, &tmp_zst, 5, sink)?;
-                let opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                zip.start_file(&entry_name, opts)
-                    .map_err(|e| CkError::Other(format!("zip write error: {e}")))?;
-                copy_file_to_writer(&tmp_zst, &mut zip, &mut buf, sink)?;
-                let _ = fs::remove_file(&tmp_zst);
-                hybrid_flash_entries.push((part_name, entry_name, true));
-            } else {
-                let entry_name = format!("images/{fname}");
-                let opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-                zip.start_file(&entry_name, opts)
-                    .map_err(|e| CkError::Other(format!("zip write error: {e}")))?;
-                copy_file_to_writer(file_path, &mut zip, &mut buf, sink)?;
-                hybrid_flash_entries.push((part_name, entry_name, false));
-            }
-        } else {
-            let method = if should_store_uncompressed(file_path) {
-                CompressionMethod::Stored
-            } else {
-                CompressionMethod::Deflated
-            };
-            let opts = SimpleFileOptions::default().compression_method(method);
-            zip.start_file(&rel, opts)
-                .map_err(|e| CkError::Other(format!("zip write error: {e}")))?;
-            copy_file_to_writer(file_path, &mut zip, &mut buf, sink)?;
+        let lower = rel.to_ascii_lowercase();
+        let image = !rel.contains('/') && lower.ends_with(".img");
+        let dat = !rel.contains('/')
+            && [".new.dat", ".new.dat.br", ".new.dat.xz", ".new.dat.zst"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix));
+        if !(req.hybrid_mode && image) {
+            zip_add_file(&mut zip, path, &rel, &mut buf, sink)?;
         }
 
-        let pct = ((idx + 1) as f32 / total as f32) * 95.0;
-        sink.progress(Some(pct), &format!("Adding {rel}"));
+        if generate_installer && (image || (!req.hybrid_mode && dat)) {
+            let part = derive_partition_name(&rel);
+            check_script_name(&part)?;
+            if dat
+                && img_partitions.contains(&(Some(output_dir.clone()), part.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            if !seen.insert(part.to_ascii_lowercase()) {
+                return Err(CkError::InvalidArgument(format!(
+                    "multiple flash sources for {part}"
+                )));
+            }
+            // Keep normal ZIP inputs unchanged. Recovery needs a raw stream even
+            // for sparse or block-OTA inputs, so store a separate raw entry then.
+            let mut raw = DecodedImage::open(
+                path,
+                &output_dir,
+                &part,
+                if dat { "auto" } else { "raw" },
+                sink,
+            )?;
+            if detect_file_format(&raw.path)? == ImageFormat::Sparse {
+                raw.expand_sparse(&output_dir, sink)?;
+            }
+            let raw_size = raw.path.metadata()?.len();
+            if raw_size == 0 {
+                return Err(CkError::InvalidArgument(format!(
+                    "empty partition image: {rel}"
+                )));
+            }
+            let compressed = req.hybrid_mode && raw_size > threshold_bytes;
+            let entry = if compressed {
+                let entry = format!("images/{rel}.zst");
+                let zst = temp_file_for(&zip_path)?.into_temp_path();
+                compress_file(CompressionAlgo::Zstd, &raw.path, &zst, 5, sink)?;
+                zip_add_file(&mut zip, &zst, &entry, &mut buf, sink)?;
+                entry
+            } else if req.hybrid_mode || raw.staged.is_some() {
+                let entry = if req.hybrid_mode {
+                    format!("images/{rel}")
+                } else {
+                    format!("images/{part}.raw.img")
+                };
+                zip_add_file(&mut zip, &raw.path, &entry, &mut buf, sink)?;
+                entry
+            } else {
+                rel.clone()
+            };
+            flash_entries.push(FlashEntry {
+                part,
+                entry,
+                raw_size,
+                compressed,
+            });
+        }
+        sink.progress(
+            Some((idx + 1) as f32 / files.len() as f32 * 95.0),
+            &format!("Adding {rel}"),
+        );
     }
 
-    if req.hybrid_mode {
-        let script =
-            generate_hybrid_update_binary(req.device_code.as_deref(), &hybrid_flash_entries);
-        let opts = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o755);
-        zip.start_file("META-INF/com/google/android/update-binary", opts)
-            .map_err(|e| CkError::Other(format!("zip write error: {e}")))?;
-        zip.write_all(script.as_bytes())?;
-
-        let script_opts =
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip.start_file("META-INF/com/google/android/updater-script", script_opts)
-            .map_err(|e| CkError::Other(format!("zip write error: {e}")))?;
-        zip.write_all(b"# Cervine Kitchen hybrid ROM\n")?;
+    sink.check_canceled()?;
+    if req.hybrid_mode && flash_entries.is_empty() {
+        return Err(CkError::NotFound(
+            "hybrid ZIP requires a flashable top-level .img partition".into(),
+        ));
+    }
+    if !flash_entries.is_empty() {
+        let device = req
+            .device_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = device {
+            check_script_name(name)?;
+        }
+        zip_add_text(
+            &mut zip,
+            UPDATE_BINARY,
+            &recovery_script(device, &flash_entries),
+        )?;
+        if req.hybrid_mode {
+            zip_add_text(&mut zip, UPDATER_SCRIPT, "# Cervine Kitchen hybrid ROM\n")?;
+            let (sh, bat) = fastboot_scripts(&flash_entries);
+            zip_add_text(&mut zip, "flash_all.sh", &sh)?;
+            zip_add_text(&mut zip, "flash_all.bat", &bat)?;
+        } else {
+            let mut edify = String::from("ui_print(\"Installing ROM\");\n");
+            let mut metadata = String::from("ota-type=BLOCK\n");
+            if let Some(name) = device {
+                edify.push_str(&format!(
+                    "assert(getprop(\"ro.product.device\") == \"{name}\");\n"
+                ));
+                metadata.push_str(&format!("pre-device={name}\n"));
+            }
+            for image in &flash_entries {
+                edify.push_str(&format!(
+                    "assert(package_extract_file(\"{}\", \"/dev/block/by-name/{}\"));\n",
+                    image.entry, image.part
+                ));
+            }
+            zip_add_text(&mut zip, UPDATER_SCRIPT, &edify)?;
+            if !meta_root.join(OTA_METADATA).is_file() {
+                zip_add_text(&mut zip, OTA_METADATA, &metadata)?;
+            }
+        }
     }
 
-    zip.finish()
+    let mut finished = zip
+        .finish()
         .map_err(|e| CkError::Other(format!("failed finalizing ZIP: {e}")))?;
+    finished.flush()?;
+    sink.check_canceled()?;
+    persist_temp_file(finished, &zip_path)?;
     sink.progress(Some(100.0), "ROM ZIP complete");
     Ok(zip_path)
 }
@@ -2323,4 +2490,156 @@ pub fn patch_metadata(
     }
 
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_propagates_producer_and_writer_failures() {
+        // Only mock functions are invoked. Replace the block-device check with
+        // a check for a harmless fixture, and never run a real flash command.
+        let script = recovery_script(
+            None,
+            &[FlashEntry {
+                part: "system".into(),
+                entry: "images/system.img.zst".into(),
+                raw_size: 4,
+                compressed: true,
+            }],
+        );
+        let script = script
+            .replace("/dev/block", "./mock-block")
+            .replace("[ -b \"$TARGET\" ]", "[ -f fixture ]");
+        let mock = r#"
+getprop() { :; }
+unzip() {
+    if [ "$FAIL" = short ]; then printf abc; else printf abcd; fi
+    if [ "$FAIL" = late ]; then
+        [ ! -f first-pass ] || return 1
+        : > first-pass
+    fi
+    [ "$FAIL" != unzip ]
+}
+zstd() { cat; [ "$FAIL" != zstd ]; }
+dd() { cat > written; [ "$FAIL" != dd ]; }
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("fixture"), b"").unwrap();
+        for fail in ["unzip", "zstd", "short", "late", "dd", "none"] {
+            let result = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("{mock}\n{script}"),
+                    "update-binary",
+                    "3",
+                    "1",
+                    "fake.zip",
+                ])
+                .env("FAIL", fail)
+                .current_dir(tmp.path())
+                .output();
+            if cfg!(windows)
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return;
+            }
+            let result = result.unwrap();
+            assert_eq!(
+                result.status.success(),
+                fail == "none",
+                "{fail}: {result:?}"
+            );
+            let written = tmp.path().join("written");
+            if matches!(fail, "none" | "dd" | "late") {
+                assert_eq!(fs::read(&written).unwrap(), b"abcd");
+                fs::remove_file(written).unwrap();
+            } else {
+                assert!(!written.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn zip64_local_header_at_boundary_for_stored_and_deflated_files() {
+        for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+            for (size, large) in [
+                (u32::MAX as u64 - 1, false),
+                (u32::MAX as u64, true),
+                (1 << 32, true),
+            ] {
+                let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                writer
+                    .start_file("a", zip_options(method, size, "a"))
+                    .unwrap();
+                let bytes = writer.finish().unwrap().into_inner();
+                // ZIP local header extra length, followed by the ZIP64 tag after the file name.
+                assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]) > 0, large);
+                if large {
+                    assert_eq!(&bytes[31..33], &[1, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filesystem_conversion_respects_media_markers_and_original_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = PackRequest {
+            fs_convert: true,
+            target_fs: Some("erofs".into()),
+            ..Default::default()
+        };
+        let mut info = crate::PartsInfoMap::new();
+        for (file, kind) in [
+            ("boot_meta.json", "boot"),
+            ("dtbo_meta.json", "dtbo"),
+            ("0.bmp", "logo"),
+            ("guoke_meta.json", "guoke_logo"),
+            ("splash_meta.json", "splash"),
+        ] {
+            fs::write(dir.path().join(file), "{}").unwrap();
+            assert_eq!(detect_unpacked_kind(dir.path(), "test", &info, &req), kind);
+            fs::remove_file(dir.path().join(file)).unwrap();
+        }
+        fs::write(
+            dir.path().join("boot_meta.json"),
+            r#"{"info":{"is_vendor_boot":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_unpacked_kind(dir.path(), "test", &info, &req),
+            "vendor_boot"
+        );
+        fs::remove_file(dir.path().join("boot_meta.json")).unwrap();
+        for kind in [
+            "boot",
+            "vendor_boot",
+            "dtbo",
+            "logo",
+            "ext4",
+            "f2fs",
+            "erofs",
+        ] {
+            info.insert(
+                "test".into(),
+                PartRecord {
+                    fs_type: Some(kind.into()),
+                    ..Default::default()
+                },
+            );
+            let expected = if matches!(kind, "ext4" | "f2fs") {
+                "erofs"
+            } else {
+                kind
+            };
+            assert_eq!(
+                detect_unpacked_kind(dir.path(), "test", &info, &req),
+                expected
+            );
+        }
+    }
 }

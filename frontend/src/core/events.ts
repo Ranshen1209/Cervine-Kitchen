@@ -66,6 +66,11 @@ export function parseServerEvent(raw: string): ServerEvent | null {
     }
     case 'workspace_changed':
       return { type: 'workspace_changed', project: isString(e.project) ? e.project : null };
+    case 'resync':
+      return {
+        type: 'resync',
+        skipped: typeof e.skipped === 'number' && Number.isFinite(e.skipped) && e.skipped >= 0 ? Math.floor(e.skipped) : 0,
+      };
     default:
       return null;
   }

@@ -496,12 +496,11 @@ impl ToolchainManager {
         }
 
         let mut sload_args = vec!["-d".to_string(), "0".to_string()];
-        if compress {
-            sload_args.push("-c".to_string());
-        }
-        if readonly {
-            sload_args.push("-r".to_string());
-        }
+        sload_args.extend(
+            sload_compression_args(compress, readonly)
+                .iter()
+                .map(|s| s.to_string()),
+        );
         if let Some(cfg) = fs_config {
             sload_args.push("-C".to_string());
             sload_args.push(cfg.display().to_string());
@@ -519,6 +518,14 @@ impl ToolchainManager {
         sload_args.push(out_img.display().to_string());
 
         self.run_tool("sload.f2fs", &sload_args, None, sink)
+    }
+}
+
+fn sload_compression_args(compress: bool, readonly: bool) -> &'static [&'static str] {
+    match (compress, readonly) {
+        (false, _) => &[],
+        (true, false) => &["-c"],
+        (true, true) => &["-c", "-r"],
     }
 }
 
@@ -711,6 +718,14 @@ mod tests {
     use super::*;
     use ck_common::NoopSink;
     use tempfile::tempdir;
+
+    #[test]
+    fn sload_readonly_flag_requires_compression() {
+        assert!(sload_compression_args(false, true).is_empty());
+        assert!(sload_compression_args(false, false).is_empty());
+        assert_eq!(sload_compression_args(true, false), ["-c"]);
+        assert_eq!(sload_compression_args(true, true), ["-c", "-r"]);
+    }
 
     #[test]
     fn list_tools_includes_builtins_and_externals() {

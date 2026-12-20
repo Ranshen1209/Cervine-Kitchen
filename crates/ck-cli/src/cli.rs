@@ -750,7 +750,7 @@ pub enum SdatCmd {
         name: String,
         /// Transfer list version (1-4).
         #[arg(long, default_value_t = 4)]
-        version: u32,
+        dat_version: u32,
         /// Brotli compression quality (0-11). Ignored when `--no-brotli` is set.
         #[arg(long = "brotli-quality", default_value_t = 4)]
         brotli_quality: u32,
@@ -1193,4 +1193,11 @@ pub enum UtilCmd {
         #[arg(long, value_parser = parse_u32_radix)]
         flags: u32,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn cli_argument_definitions_are_consistent() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
 }

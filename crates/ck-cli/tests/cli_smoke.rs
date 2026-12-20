@@ -315,6 +315,12 @@ fn mcp_stdio_initialize_and_tools_list() {
             r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
         )
         .unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"ping"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"missing"}}}}"#
+        )
+        .unwrap();
         // Notification without `id` should produce no response line.
         writeln!(
             stdin,
@@ -1063,4 +1069,70 @@ fn util_vbmeta_inspect_and_patch() {
     assert_eq!(patched["flags"], 3);
     assert_eq!(patched["hashtree_disabled"], true);
     assert_eq!(patched["verification_disabled"], true);
+}
+
+#[test]
+fn sdat_from_img_help_and_transfer_list_version() {
+    let help = cli_bin()
+        .args(["sdat", "from-img", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--dat-version"));
+
+    let tmp = tempdir().unwrap();
+    let img = tmp.path().join("system.img");
+    fs::write(&img, [0x42; 4096]).unwrap();
+    let out = cli_bin()
+        .args(["sdat", "from-img"])
+        .arg(img)
+        .arg(tmp.path())
+        .args(["--name", "system", "--dat-version", "3", "--no-brotli"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = fs::read_to_string(tmp.path().join("system.transfer.list")).unwrap();
+    assert_eq!(list.lines().next(), Some("3"));
+}
+
+#[test]
+fn compression_in_place_and_failed_decode_preserve_data() {
+    let tmp = tempdir().unwrap();
+    for (codec, name) in [("zstd", "sample"), ("brotli", "sample.br")] {
+        let path = tmp.path().join(name);
+        let data = b"uncompressed content".repeat(500);
+        fs::write(&path, &data).unwrap();
+        for (cmd, algo) in [("pack", codec), ("unpack", "auto")] {
+            let out = cli_bin()
+                .args(["compress", cmd])
+                .arg(&path)
+                .arg(&path)
+                .args(["--algo", algo])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), data);
+        let out = cli_bin()
+            .args(["compress", "unpack"])
+            .arg(&path)
+            .arg(&path)
+            .args(["--algo", "zstd"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(fs::read(&path).unwrap(), data);
+    }
 }

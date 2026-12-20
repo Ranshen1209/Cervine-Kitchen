@@ -2,6 +2,7 @@ package dev.cervine.kitchen.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
@@ -10,7 +11,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.UUID
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -125,6 +127,33 @@ object SafStorageBridge {
         }.getOrDefault(-1L)
     }
 
+    internal fun <T> writeAtomically(
+        destination: File,
+        isCanceled: () -> Boolean = { false },
+        write: (File) -> T,
+    ): T {
+        if (isCanceled()) throw CancellationException("任务已取消")
+        val parent = requireNotNull(destination.absoluteFile.parentFile)
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("无法创建目标目录: $parent")
+        }
+        val temp = File.createTempFile(".ck-", ".tmp", parent)
+        try {
+            val result = write(temp)
+            if (isCanceled()) throw CancellationException("任务已取消")
+            Files.move(
+                temp.toPath(),
+                destination.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+            return result
+        } catch (error: Throwable) {
+            runCatching { temp.delete() }
+            throw error
+        }
+    }
+
     @Throws(IOException::class, CancellationException::class)
     fun copyUriToFile(
         context: Context,
@@ -132,48 +161,38 @@ object SafStorageBridge {
         destFile: File,
         isCanceled: () -> Boolean = { false },
         onProgress: (copied: Long, total: Long) -> Unit = { _, _ -> },
-    ): File {
-        if (isCanceled()) {
-            throw CancellationException("任务已取消")
-        }
-        destFile.parentFile?.let { parent ->
-            if (!parent.exists() && !parent.mkdirs()) {
-                throw IOException("无法创建目标目录: ${parent.absolutePath}")
-            }
-        }
+    ): File = stageAndCommitUri(context, uri, destFile, isCanceled, onProgress) { destFile }
 
+    internal fun <T> stageAndCommitUri(
+        context: Context,
+        uri: Uri,
+        destination: File,
+        isCanceled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        transform: (File) -> T,
+    ): T = writeAtomically(destination, isCanceled) { temp ->
         val total = queryFileSize(context, uri)
         val input = context.contentResolver.openInputStream(uri)
             ?: throw IOException("无法打开所选文档进行读取")
-
-        var copied = 0L
-        val buffer = ByteArray(STREAM_BUFFER_BYTES)
-        try {
-            input.use { src ->
-                FileOutputStream(destFile).use { out ->
-                    onProgress(0L, total)
-                    while (true) {
-                        if (isCanceled()) {
-                            throw CancellationException("任务已取消")
-                        }
-                        val read = src.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        out.write(buffer, 0, read)
-                        copied += read
-                        onProgress(copied, total)
-                    }
-                    out.flush()
+        input.use { src ->
+            if (src is FileInputStream && destination.exists()) {
+                val source = Os.fstat(src.fd)
+                val target = Os.stat(destination.absolutePath)
+                require(source.st_dev != target.st_dev || source.st_ino != target.st_ino) {
+                    "输出文件与源镜像相同，请更换文件名"
                 }
             }
-            if (isCanceled()) {
-                throw CancellationException("任务已取消")
+            FileOutputStream(temp).use { out ->
+                copyStream(src, out, total, isCanceled, onProgress)
             }
-            return destFile
-        } catch (t: Throwable) {
-            runCatching { destFile.delete() }
-            throw t
         }
+        if (isCanceled()) throw CancellationException("任务已取消")
+        transform(temp)
+    }
+
+    // Only CreateDocument results are owned by this export. Never delete a caller's existing URI.
+    internal fun deleteCreatedDocument(context: Context, uri: Uri) {
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
     }
 
     @Throws(IOException::class, CancellationException::class)
@@ -181,43 +200,48 @@ object SafStorageBridge {
         context: Context,
         srcFile: File,
         destUri: Uri,
+        newlyCreated: Boolean = false,
         isCanceled: () -> Boolean = { false },
         onProgress: (copied: Long, total: Long) -> Unit = { _, _ -> },
     ): Long {
-        if (isCanceled()) {
-            throw CancellationException("任务已取消")
-        }
-        if (!srcFile.isFile || !srcFile.canRead()) {
-            throw IOException("源文件不存在或无法读取: ${srcFile.name}")
-        }
-        val total = srcFile.length()
-        val output = runCatching {
-            context.contentResolver.openOutputStream(destUri, "w")
-        }.getOrNull() ?: context.contentResolver.openOutputStream(destUri)
-            ?: throw IOException("无法打开目标位置进行写入")
-
-        var copied = 0L
-        val buffer = ByteArray(STREAM_BUFFER_BYTES)
-        FileInputStream(srcFile).use { input ->
-            output.use { out ->
-                onProgress(0L, total)
-                while (true) {
-                    if (isCanceled()) {
-                        throw CancellationException("任务已取消")
-                    }
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    if (read == 0) continue
-                    out.write(buffer, 0, read)
-                    copied += read
-                    onProgress(copied, total)
+        try {
+            if (isCanceled()) throw CancellationException("任务已取消")
+            val written = FileInputStream(srcFile).use { input ->
+                val output = context.contentResolver.openOutputStream(destUri, "w")
+                    ?: throw IOException("无法打开目标位置进行写入")
+                output.use { out ->
+                    copyStream(input, out, input.channel.size(), isCanceled, onProgress)
                 }
-                out.flush()
             }
+            if (isCanceled()) throw CancellationException("任务已取消")
+            return written
+        } catch (t: Throwable) {
+            if (newlyCreated) deleteCreatedDocument(context, destUri)
+            throw t
         }
-        if (isCanceled()) {
-            throw CancellationException("任务已取消")
+    }
+
+    private fun copyStream(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        total: Long,
+        isCanceled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ): Long {
+        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        var copied = 0L
+        onProgress(0L, total)
+        while (true) {
+            if (isCanceled()) throw CancellationException("任务已取消")
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            output.write(buffer, 0, read)
+            copied += read
+            onProgress(copied, total)
         }
+        output.flush()
+        if (isCanceled()) throw CancellationException("任务已取消")
         return copied
     }
 
@@ -338,10 +362,8 @@ object SafStorageBridge {
     ): File {
         val displayName = queryDisplayName(context, uri)
         val stageRoot = File(context.cacheDir, subDir)
-        val slotDir = File(
-            stageRoot,
-            "s_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}",
-        )
+        Files.createDirectories(stageRoot.toPath())
+        val slotDir = Files.createTempDirectory(stageRoot.toPath(), "s_").toFile()
         val destFile = File(slotDir, displayName)
         return try {
             copyUriToFile(
@@ -352,7 +374,7 @@ object SafStorageBridge {
                 onProgress = onProgress,
             )
         } catch (t: Throwable) {
-            runCatching { slotDir.deleteRecursively() }
+            runCatching { slotDir.delete() }
             throw t
         }
     }
@@ -375,7 +397,7 @@ object SafStorageBridge {
                 stageRoot.path + File.separatorChar
             }
             if (parent != null && parent != stageRoot && parent.path.startsWith(rootPrefix)) {
-                parent.deleteRecursively()
+                parent.delete()
             }
         }
     }

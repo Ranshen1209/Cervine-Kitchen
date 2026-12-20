@@ -11,6 +11,7 @@ import type {
   PackOptions,
   PackOutputFormat,
   PartitionEntry,
+  ProjectStructure,
   SlotMode,
 } from './types';
 
@@ -158,6 +159,16 @@ export interface JobView {
   error?: string;
 }
 
+export function isTerminalJobStatus(status: JobViewStatus | string | undefined): boolean {
+  return status === 'completed' || status === 'succeeded' || status === 'failed' || status === 'canceled';
+}
+
+export function normalizeJobStatus(status: JobViewStatus | string | undefined): JobViewStatus {
+  if (status === 'completed' || status === 'succeeded') return 'completed';
+  if (status === 'failed' || status === 'canceled') return status;
+  return 'running';
+}
+
 /** Most recently started job that is still running. */
 export function pickActiveJob(jobs: readonly JobView[]): JobView | null {
   for (let i = jobs.length - 1; i >= 0; i -= 1) {
@@ -171,22 +182,39 @@ export function upsertJob(jobs: readonly JobView[], patch: Partial<JobView> & { 
   const idx = jobs.findIndex((j) => j.id === patch.id);
   let next: JobView[];
   if (idx >= 0) {
+    const existing = jobs[idx]!;
     next = jobs.slice();
-    next[idx] = { ...jobs[idx]!, ...patch };
+    if (isTerminalJobStatus(existing.status)) {
+      const incomingTerminal = patch.status !== undefined && isTerminalJobStatus(patch.status);
+      const merged: JobView = { ...existing };
+      if (existing.title === existing.id && patch.title && patch.title !== existing.id) {
+        merged.title = patch.title;
+      }
+      if (incomingTerminal) {
+        if (merged.durationMs === undefined && patch.durationMs !== undefined) merged.durationMs = patch.durationMs;
+        if (merged.error === undefined && patch.error !== undefined) merged.error = patch.error;
+      }
+      next[idx] = merged;
+    } else {
+      const sanitized: Partial<JobView> & { id: string } = { ...patch };
+      if (patch.status !== undefined) sanitized.status = normalizeJobStatus(patch.status);
+      next[idx] = { ...existing, ...sanitized };
+    }
   } else {
+    const status = patch.status !== undefined ? normalizeJobStatus(patch.status) : 'running';
     next = [
       ...jobs,
       {
         title: patch.title ?? patch.id,
-        status: 'running',
         percent: null,
         message: '',
         startedAt: new Date().toISOString(),
         ...patch,
+        status,
       },
     ];
   }
-  const finished = next.filter((j) => j.status !== 'running');
+  const finished = next.filter((j) => isTerminalJobStatus(j.status));
   if (finished.length > keepFinished) {
     const drop = new Set(finished.slice(0, finished.length - keepFinished).map((j) => j.id));
     next = next.filter((j) => !drop.has(j.id));
@@ -228,6 +256,27 @@ function matchesQuery(haystack: readonly (string | null | undefined)[], query: s
   if (terms.length === 0) return true;
   const text = haystack.filter(Boolean).join(' ').toLowerCase();
   return terms.every((t) => text.includes(t));
+}
+
+/** Location-aware unique key matching ck-engine split_location ("out/<fileName>" or "work/<fileName>"). */
+export function partitionEntryKey(p: Pick<PartitionEntry, 'inOutput' | 'fileName' | 'name'>): string {
+  return `${p.inOutput ? 'out' : 'work'}/${p.fileName || p.name}`;
+}
+
+/** Candidate files counted in ROM ZIP packaging preview for single or split workspace structure. */
+export function selectZipPreviewEntries(
+  partitions: readonly PartitionEntry[],
+  structure: ProjectStructure | null | undefined,
+  projectName?: string | null,
+): PartitionEntry[] {
+  const mode: ProjectStructure = structure ?? (partitions.some((p) => p.inOutput) ? 'split' : 'single');
+  const defaultZipName = projectName ? `${projectName.toLowerCase()}_rom.zip` : null;
+  return partitions.filter((p) => {
+    if (mode === 'split' ? !p.inOutput : p.inOutput) return false;
+    if (p.kind === 'directory' || p.kind === 'payload' || p.format === 'payload') return false;
+    if (defaultZipName && (p.fileName || p.name).toLowerCase() === defaultZipName) return false;
+    return true;
+  });
 }
 
 export function filterPartitions(parts: readonly PartitionEntry[], query: string): PartitionEntry[] {

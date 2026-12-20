@@ -25,6 +25,4 @@ tar.workspace = true
 flate2.workspace = true
 zstd.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

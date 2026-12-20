@@ -11,6 +11,26 @@ use uuid::Uuid;
 const EVENT_BUS_CAPACITY: usize = 512;
 const MAX_JOB_HISTORY: usize = 200;
 
+fn prune_history(jobs: &mut Vec<JobInfo>) {
+    let mut overflow = jobs.len().saturating_sub(MAX_JOB_HISTORY);
+    if overflow == 0 {
+        return;
+    }
+    jobs.retain(|job| {
+        if overflow > 0
+            && matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            )
+        {
+            overflow -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// Progress sink backed by `JobManager`'s broadcast channel and job registry.
 #[derive(Clone)]
 pub struct JobProgressSink {
@@ -177,13 +197,9 @@ impl JobManager {
                 duration_ms: None,
                 error: None,
             });
-            if jobs.len() > MAX_JOB_HISTORY {
-                let overflow = jobs.len() - MAX_JOB_HISTORY;
-                jobs.drain(0..overflow);
-            }
+            self.active.write().insert(job_id.clone(), cancel.clone());
+            prune_history(&mut jobs);
         }
-
-        self.active.write().insert(job_id.clone(), cancel.clone());
 
         let _ = self.tx.send(KitchenEvent::JobStarted {
             job_id: job_id.clone(),
@@ -224,8 +240,6 @@ impl JobManager {
                 }
             };
 
-            active.write().remove(&jid);
-
             {
                 let mut guard = jobs.write();
                 if let Some(job) = guard.iter_mut().find(|j| j.job_id == jid) {
@@ -247,6 +261,8 @@ impl JobManager {
                         JobStatus::Running => {}
                     }
                 }
+                active.write().remove(&jid);
+                prune_history(&mut guard);
             }
 
             let _ = tx.send(KitchenEvent::JobFinished {
@@ -262,5 +278,51 @@ impl JobManager {
         });
 
         job_id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn history_pressure_keeps_active_job_visible_and_cancelable() {
+        let manager = JobManager::new();
+        let (release, wait) = std::sync::mpsc::channel();
+        let id = manager.spawn_blocking_job("held", None, move |sink| {
+            let _ = wait.recv();
+            sink.check_canceled()
+        });
+        {
+            let mut jobs = manager.jobs.write();
+            let mut job = jobs[0].clone();
+            for n in 1..=MAX_JOB_HISTORY {
+                job.job_id = format!("other-{n}");
+                jobs.push(job.clone());
+            }
+            prune_history(&mut jobs);
+            assert_eq!(jobs.len(), MAX_JOB_HISTORY + 1);
+            jobs[1].status = JobStatus::Failed;
+            jobs[2].status = JobStatus::Completed;
+            prune_history(&mut jobs);
+            assert_eq!(jobs.len(), MAX_JOB_HISTORY);
+            assert_eq!(jobs[1].job_id, "other-2");
+        }
+        assert_eq!(manager.get_job(&id).unwrap().status, JobStatus::Running);
+        assert!(manager.cancel_job(&id));
+        let mut events = manager.subscribe();
+        release.send(()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event,
+            KitchenEvent::JobFinished {
+                status: JobStatus::Canceled,
+                ..
+            }
+        ));
+        assert!(!manager.cancel_job(&id));
     }
 }

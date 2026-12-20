@@ -113,11 +113,38 @@ fn tools_schema_list() -> Value {
 
 /// Handles a single JSON-RPC 2.0 MCP request (`initialize`, `tools/list`, `tools/call`).
 pub fn handle_mcp_request(engine: &KitchenEngine, body: &Value) -> Value {
+    handle_mcp_request_optional(engine, body).unwrap_or(Value::Null)
+}
+
+pub fn handle_mcp_request_optional(engine: &KitchenEngine, body: &Value) -> Option<Value> {
     let id = body.get("id").cloned().unwrap_or(Value::Null);
+    if !matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
+        return Some(error_response(
+            &Value::Null,
+            -32600,
+            "Invalid Request: invalid id",
+        ));
+    }
+    if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(error_response(
+            &id,
+            -32600,
+            "Invalid Request: expected JSON-RPC 2.0",
+        ));
+    }
     let Some(method) = body.get("method").and_then(Value::as_str) else {
-        return error_response(&id, -32600, "Invalid Request: missing method");
+        return Some(error_response(
+            &id,
+            -32600,
+            "Invalid Request: missing method",
+        ));
     };
 
+    let response = dispatch(engine, body, method, id);
+    body.get("id").map(|_| response)
+}
+
+fn dispatch(engine: &KitchenEngine, body: &Value, method: &str, id: Value) -> Value {
     match method {
         "initialize" => ok_response(
             &id,
@@ -141,11 +168,18 @@ pub fn handle_mcp_request(engine: &KitchenEngine, body: &Value) -> Value {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(&id, -32602, "Invalid params: missing tool name");
             };
-            let args = params
-                .get("arguments")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let empty = serde_json::Map::new();
+            let args = match params.get("arguments") {
+                Some(Value::Object(args)) => args,
+                None | Some(Value::Null) => &empty,
+                _ => {
+                    return error_response(
+                        &id,
+                        -32602,
+                        "Invalid params: arguments must be an object",
+                    )
+                }
+            };
 
             let result = match name {
                 "list_projects" => match engine.list_projects() {
@@ -215,7 +249,11 @@ pub fn handle_mcp_request(engine: &KitchenEngine, body: &Value) -> Value {
                     tool_text_result(json!({ "tools": tools }), false)
                 }
                 other => {
-                    return error_response(&id, -32601, format!("Unknown tool: {other}"));
+                    return error_response(
+                        &id,
+                        -32602,
+                        format!("Invalid params: unknown tool {other}"),
+                    );
                 }
             };
 

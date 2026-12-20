@@ -1,11 +1,13 @@
-use crate::fs_patch::{create_link, ensure_dir_case_sensitive, literal, validate_component};
+use crate::fs_patch::{
+    capability_token, create_link, ensure_dir_case_sensitive, literal, validate_component,
+};
 use byteorder::{ByteOrder, LittleEndian as Le};
 use ck_common::{ensure_parent_dir, to_long_path, CkError, CkResult, FsConfigEntry, ProgressSink};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -142,17 +144,7 @@ impl Meta {
                 self.context = Some(s.into());
             }
             b"capability" => {
-                check(
-                    matches!(value.len(), 12 | 20 | 24),
-                    "invalid capability size",
-                )?;
-                let hi = if value.len() >= 20 {
-                    u32at(value, 12) as u64
-                } else {
-                    0
-                };
-                let mask = (hi << 32) | u32at(value, 4) as u64;
-                self.capabilities = Some(format!("capabilities=0x{mask:x}"));
+                self.capabilities = Some(capability_token(value)?);
             }
             _ => (),
         }
@@ -249,6 +241,7 @@ pub(crate) fn extract<F: Filesystem>(
     let mut rules = BTreeMap::new();
     let mut labels = BTreeMap::new();
     let mut links = Vec::new();
+    let mut regular = HashMap::<u64, PathBuf>::new();
     while let Some((rel, id)) = todo.pop() {
         sink.check_canceled()?;
         let path = join_rel(&out_long, &rel);
@@ -299,14 +292,38 @@ pub(crate) fn extract<F: Filesystem>(
                 summary.dirs += 1;
             }
             REG => {
-                let mut file = atomic_file(&path)?;
-                fsys.data(&inode, &meta, file.as_file_mut(), sink)?;
-                check(
-                    file.as_file_mut().stream_position()? == meta.size,
-                    "short file",
-                )?;
-                file.as_file().set_len(meta.size)?;
-                file.persist_noclobber(&path).map_err(|e| e.error)?;
+                let linked = match regular.get(&id) {
+                    Some(first) => match fs::hard_link(first, &path) {
+                        Ok(()) => true,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::Unsupported
+                                    | ErrorKind::PermissionDenied
+                                    | ErrorKind::CrossesDevices
+                                    | ErrorKind::TooManyLinks
+                            ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50))) =>
+                        {
+                            sink.warn(&format!(
+                                "Cannot hardlink {key}, extracting a separate copy: {e}"
+                            ));
+                            false
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
+                    None => false,
+                };
+                if !linked {
+                    let mut file = atomic_file(&path)?;
+                    fsys.data(&inode, &meta, file.as_file_mut(), sink)?;
+                    check(
+                        file.as_file_mut().stream_position()? == meta.size,
+                        "short file",
+                    )?;
+                    file.as_file().set_len(meta.size)?;
+                    file.persist_noclobber(&path).map_err(|e| e.error)?;
+                    regular.entry(id).or_insert(path);
+                }
                 summary.files += 1;
                 summary.total_bytes = add(summary.total_bytes, meta.size)?;
             }

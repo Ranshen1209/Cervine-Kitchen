@@ -303,11 +303,7 @@ pub fn create_dtbo(
             } else {
                 DTBO_MAGIC
             },
-            if parsed.page_size == 0 {
-                2048
-            } else {
-                parsed.page_size
-            },
+            parsed.page_size,
             parsed.version.min(1),
             parsed.entries,
         )
@@ -446,6 +442,23 @@ mod tests {
     use super::*;
     use ck_common::NoopSink;
     use tempfile::TempDir;
+
+    #[test]
+    fn preserves_explicit_zero_page_size_and_defaults_only_without_metadata() {
+        let dir = TempDir::new().unwrap();
+        let image = dir.path().join("test.img");
+        fs::write(dir.path().join("dtbo.0"), b"overlay").unwrap();
+        let mut meta = create_dtbo(dir.path(), &image, &NoopSink::new()).unwrap();
+        assert_eq!(meta.page_size, 2048);
+        meta.page_size = 0;
+        fs::write(
+            dir.path().join("dtbo_meta.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        create_dtbo(dir.path(), &image, &NoopSink::new()).unwrap();
+        assert_eq!(inspect_dtbo(&image).unwrap().page_size, 0);
+    }
 
     #[test]
     fn roundtrip_dtbo_v0_exact_byte_equality() {

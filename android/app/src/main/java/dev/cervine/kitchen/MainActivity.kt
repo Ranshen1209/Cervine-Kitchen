@@ -21,7 +21,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +32,11 @@ import dev.cervine.kitchen.tile.QuickImportTileService
 import dev.cervine.kitchen.tile.QuickToolsTileService
 import dev.cervine.kitchen.ui.components.KitchenConfirmDialog
 import dev.cervine.kitchen.ui.screens.KitchenRootScreen
+import dev.cervine.kitchen.ui.screens.KitchenToolKind
+import dev.cervine.kitchen.ui.screens.NavJumpEvent
+import dev.cervine.kitchen.ui.screens.ToolPickRequest
+import dev.cervine.kitchen.ui.screens.ToolPickResult
+import dev.cervine.kitchen.ui.screens.ToolPicker
 import dev.cervine.kitchen.ui.theme.CervineKitchenTheme
 import dev.cervine.kitchen.ui.theme.CervineToneKind
 import dev.cervine.kitchen.ui.theme.resolveDarkTheme
@@ -44,6 +48,8 @@ import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private data class WidgetPinGuidePrompt(
     val label: String,
@@ -52,7 +58,13 @@ private data class WidgetPinGuidePrompt(
 )
 
 class MainActivity : ComponentActivity() {
-    private val initialTabState = mutableIntStateOf(0)
+    private var navSequence = 0L
+    private var navJump by mutableStateOf<NavJumpEvent?>(null)
+
+    private fun jumpTo(tab: Int) {
+        navJump = NavJumpEvent(tab, ++navSequence)
+    }
+
     private val notificationsGrantedState = mutableStateOf(true)
     private val batteryIgnoredState = mutableStateOf(false)
     private val widgetPinGuideState = mutableStateOf<WidgetPinGuidePrompt?>(null)
@@ -62,8 +74,16 @@ class MainActivity : ComponentActivity() {
     private var widgetPinFocusLost = false
 
     private var pendingExportAbsPath: String? = null
-    private var pendingSinglePick: ((Uri) -> Unit)? = null
-    private var pendingMultiPick: ((List<Uri>) -> Unit)? = null
+    private var pendingTool: ToolPickRequest? = null
+    private var toolResult by mutableStateOf<ToolPickResult?>(null)
+
+    private fun deliverToolResult(uris: List<Uri>) {
+        val request = pendingTool ?: return
+        pendingTool = null
+        if (uris.isEmpty()) return
+        toolResult = ToolPickResult(request, uris)
+        jumpTo(2)
+    }
 
     private val importDocLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -76,21 +96,13 @@ class MainActivity : ComponentActivity() {
     private val pickSingleToolLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
-        val callback = pendingSinglePick
-        pendingSinglePick = null
-        if (uri != null) {
-            callback?.invoke(uri)
-        }
+        deliverToolResult(listOfNotNull(uri))
     }
 
     private val pickMultiToolLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
-        val callback = pendingMultiPick
-        pendingMultiPick = null
-        if (uris.isNotEmpty()) {
-            callback?.invoke(uris)
-        }
+        deliverToolResult(uris)
     }
 
     private val exportDocLauncher = registerForActivityResult(
@@ -115,6 +127,17 @@ class MainActivity : ComponentActivity() {
         schedulePermissionRefreshBurst()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(STATE_NAV_SEQUENCE, navSequence)
+        outState.putString(STATE_EXPORT_SOURCE, pendingExportAbsPath)
+        val request = pendingTool ?: toolResult?.request ?: return
+        outState.putString(STATE_TOOL, Json.encodeToString(request))
+        toolResult?.let { result ->
+            outState.putStringArrayList(STATE_TOOL_URIS, ArrayList(result.uris.map(Uri::toString)))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -124,7 +147,16 @@ class MainActivity : ComponentActivity() {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
 
-        handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        } else {
+            navSequence = savedInstanceState.getLong(STATE_NAV_SEQUENCE)
+            pendingExportAbsPath = savedInstanceState.getString(STATE_EXPORT_SOURCE)
+            pendingTool = savedInstanceState.getString(STATE_TOOL)?.let { Json.decodeFromString<ToolPickRequest>(it) }
+            savedInstanceState.getStringArrayList(STATE_TOOL_URIS)?.let { uris ->
+                deliverToolResult(uris.map(Uri::parse))
+            }
+        }
         refreshSystemPermissionStates()
 
         val repository = CervineKitchenApp.from(this).repository
@@ -153,7 +185,7 @@ class MainActivity : ComponentActivity() {
                 KitchenRootScreen(
                     state = state,
                     actions = repository,
-                    initialTab = initialTabState.intValue,
+                    navJump = navJump,
                     notificationsGranted = notificationsGrantedState.value,
                     batteryIgnored = batteryIgnoredState.value,
                     previewBackdropTone = previewBackdropTone,
@@ -169,14 +201,18 @@ class MainActivity : ComponentActivity() {
                     onShareFile = { absPath ->
                         shareWorkspaceFile(absPath)
                     },
-                    onPickSingleFile = { onPicked ->
-                        pendingSinglePick = onPicked
-                        pickSingleToolLauncher.launch(arrayOf("*/*"))
-                    },
-                    onPickMultipleFiles = { onPicked ->
-                        pendingMultiPick = onPicked
-                        pickMultiToolLauncher.launch(arrayOf("*/*"))
-                    },
+                    picker = ToolPicker(
+                        result = toolResult,
+                        launch = { request ->
+                            pendingTool = request
+                            if (request.tool == KitchenToolKind.SPARSE_MERGE) {
+                                pickMultiToolLauncher.launch(arrayOf("*/*"))
+                            } else {
+                                pickSingleToolLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        consume = { result -> if (toolResult === result) toolResult = null },
+                    ),
                     onCopyText = { text ->
                         copyToClipboard(text)
                         repository.emitToast("已复制")
@@ -337,26 +373,23 @@ class MainActivity : ComponentActivity() {
         val tab = intent.getIntExtra(EXTRA_INITIAL_TAB, -1).takeIf { it in 0..3 }
             ?: intent.getStringExtra(EXTRA_INITIAL_TAB)?.toIntOrNull()?.takeIf { it in 0..3 }
             ?: -1
-        if (tab in 0..3) {
-            initialTabState.intValue = tab
-        }
-
         val quickAction = intent.getStringExtra(EXTRA_QUICK_ACTION).orEmpty()
-        if (quickAction.isEmpty()) return
 
         when (quickAction) {
             QUICK_ACTION_IMPORT,
             SHORTCUT_ACTION_IMPORT,
             -> {
-                initialTabState.intValue = 0
+                jumpTo(0)
                 window.decorView.post { launchSafImportPicker() }
             }
 
             QUICK_ACTION_TOOLS,
             SHORTCUT_ACTION_TOOLS,
             -> {
-                initialTabState.intValue = 2
+                jumpTo(2)
             }
+
+            else -> if (tab in 0..3) jumpTo(tab)
         }
         intent.removeExtra(EXTRA_QUICK_ACTION)
     }
@@ -478,6 +511,10 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val STATE_NAV_SEQUENCE = "nav_sequence"
+        private const val STATE_EXPORT_SOURCE = "export_source"
+        private const val STATE_TOOL = "tool_request"
+        private const val STATE_TOOL_URIS = "tool_uris"
         const val EXTRA_INITIAL_TAB = "extra_initial_tab"
         const val EXTRA_QUICK_ACTION = "extra_quick_action"
         const val QUICK_ACTION_IMPORT = "quick_import"

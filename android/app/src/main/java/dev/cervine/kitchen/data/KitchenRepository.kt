@@ -9,12 +9,13 @@ import dev.cervine.kitchen.ui.components.formatBytes
 import dev.cervine.kitchen.ui.theme.KitchenAppearanceConfig
 import dev.cervine.kitchen.widget.KitchenWidgetUpdater
 import java.io.File
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,11 +55,10 @@ class KitchenRepository(
     @Volatile
     private var bridge: KitchenBridge? = null
 
-    private val activeTaskLock = AtomicBoolean(false)
-    @Volatile
-    private var currentTaskId: String? = null
-    private val currentTaskCanceled = AtomicBoolean(false)
-    private val apkScanLock = AtomicBoolean(false)
+    // The published running state is the admission gate, including final refresh.
+    private val taskControl = Any()
+    private val canceledTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val refreshMutex = Mutex()
 
     private val logLock = Any()
     private val logBuffer = ArrayDeque<KitchenLogEntry>(MAX_LOG_ENTRIES)
@@ -76,6 +77,7 @@ class KitchenRepository(
     private val _uiState = MutableStateFlow(
         KitchenUiState(
             cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            maxThreads = prefs.loadMaxThreads(),
             effectiveThreads = KitchenPrefs.recommendedAutoThreads(),
             appearance = prefs.loadAppearance(),
         ),
@@ -223,7 +225,7 @@ class KitchenRepository(
         }
     }
 
-    private suspend fun refreshAllInternal(silent: Boolean) {
+    private suspend fun refreshAllInternal(silent: Boolean) = refreshMutex.withLock {
         if (!silent) {
             _uiState.update { it.copy(refreshing = true) }
         }
@@ -291,6 +293,8 @@ class KitchenRepository(
                     projectDetail = projectDetail,
                     partitions = partitions,
                     outputFiles = outputFiles,
+                    apkScanGeneration = if (projectChanged) state.apkScanGeneration + 1 else state.apkScanGeneration,
+                    apkScanning = !projectChanged && state.apkScanning,
                     apks = if (projectChanged) emptyList() else state.apks,
                     apkBackupCount = if (projectChanged) 0 else state.apkBackupCount,
                     refreshing = false,
@@ -330,14 +334,15 @@ class KitchenRepository(
         scope.launch {
             try {
                 val clamped = threads.coerceIn(0, KitchenPrefs.MAX_THREAD_CAP)
-                prefs.saveMaxThreads(clamped)
                 val b = ensureBridge()
                 val effective = b.setThreadLimit(clamped.toUInt()).toInt()
+                prefs.saveMaxThreads(clamped)
                 val settings = runCatching {
                     json.decodeFromString<KitchenEngineSettings>(b.getSettingsJson())
                 }.getOrDefault(_uiState.value.settings.copy(threads = effective))
                 _uiState.update {
                     it.copy(
+                        maxThreads = clamped,
                         effectiveThreads = effective,
                         settings = settings,
                     )
@@ -367,6 +372,7 @@ class KitchenRepository(
                 patch.threads?.let { prefs.saveMaxThreads(it) }
                 _uiState.update {
                     it.copy(
+                        maxThreads = patch.threads ?: it.maxThreads,
                         settings = updated,
                         effectiveThreads = effective,
                     )
@@ -485,7 +491,7 @@ class KitchenRepository(
             SafStorageBridge.openReadableSource(
                 context = appContext,
                 uri = uri,
-                isCanceled = { canceled.get() },
+                isCanceled = canceled,
             ) { copied, total ->
                 val pct = if (total > 0L) {
                     ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
@@ -510,6 +516,7 @@ class KitchenRepository(
                     sourceName = source.displayName,
                     autoUnpack = autoUnpack,
                 )
+                checkTaskCanceled(taskId)
                 val imported = b.importSource(
                     taskId = taskId,
                     project = project,
@@ -526,12 +533,14 @@ class KitchenRepository(
         launchLongTask(
             title = "导出 ${srcFile.name}",
             initialStage = "导出文件",
+            onNotStarted = { SafStorageBridge.deleteCreatedDocument(appContext, destinationUri) },
         ) { _, _, canceled, _, updateProgress ->
             val written = SafStorageBridge.copyFileToUri(
                 context = appContext,
                 srcFile = srcFile,
                 destUri = destinationUri,
-                isCanceled = { canceled.get() },
+                newlyCreated = true,
+                isCanceled = canceled,
             ) { copied, total ->
                 val pct = if (total > 0L) {
                     ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
@@ -621,57 +630,54 @@ class KitchenRepository(
         }
     }
 
-    override fun deletePartition(partName: String) {
-        val project = requireActiveProjectOrToast() ?: return
+    override fun deletePartitionEntry(project: String, fileName: String, inOutput: Boolean) {
+        if (project != _uiState.value.activeProject) return
         scope.launch {
             try {
                 val b = ensureBridge()
-                b.deletePartition(project, partName)
+                b.deletePartitionEntry(project, fileName, inOutput)
                 refreshAllInternal(silent = true)
-                appendLog("warn", "已删除分区: $partName")
-                emitToast("已删除分区 $partName")
+                appendLog("warn", "已删除分区: $fileName")
+                emitToast("已删除分区 $fileName")
             } catch (t: Throwable) {
                 val msg = formatError(t)
-                appendLog("error", "删除分区失败 ($partName): $msg")
+                appendLog("error", "删除分区失败 ($fileName): $msg")
                 emitToast("删除分区失败: $msg")
             }
         }
     }
 
-    override fun cancelActiveTask() {
-        val taskId = currentTaskId
-        currentTaskCanceled.set(true)
-        _uiState.update { state ->
-            if (state.activeTask.running) {
-                state.copy(
-                    activeTask = state.activeTask.copy(
-                        canceling = true,
-                        stage = "正在取消",
-                        message = "正在等待底层任务安全中止...",
-                    ),
-                )
-            } else {
-                state
+    override fun cancelActiveTask() = cancelTask(_uiState.value.activeTask.taskId)
+
+    fun cancelTask(taskId: String) {
+        synchronized(taskControl) {
+            val task = _uiState.value.activeTask
+            if (!task.running || task.finishing || task.taskId != taskId || !canceledTaskIds.add(taskId)) return
+            _uiState.update { state ->
+                state.copy(activeTask = state.activeTask.copy(
+                    canceling = true,
+                    stage = "正在取消",
+                    message = "正在等待底层任务安全中止...",
+                ))
             }
         }
-        if (taskId != null) {
-            syncWidgetsAndTiles(force = true)
-            appendLog("warn", "请求取消任务 [$taskId]")
-            emitToast("正在取消任务...")
-            scope.launch {
-                runCatching { bridge?.cancelTask(taskId) }
-            }
-        }
+        // Rust also remembers cancellation between the local check and registration.
+        runCatching { bridge?.cancelTask(taskId) }
+        syncWidgetsAndTiles(force = true)
+        appendLog("warn", "请求取消任务 [$taskId]")
+        emitToast("正在取消任务...")
     }
 
-    override suspend fun inspectPartitionDetails(partName: String): Result<PartitionDetailsDto> =
+    private fun checkTaskCanceled(taskId: String) {
+        if (taskId in canceledTaskIds) throw CancellationException("任务已取消")
+    }
+
+    override suspend fun inspectPartitionEntryDetails(project: String, fileName: String, inOutput: Boolean): Result<PartitionDetailsDto> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val project = _uiState.value.activeProject
-                    ?: throw IllegalStateException("请先选择或创建工程")
                 val b = ensureBridge()
                 json.decodeFromString<PartitionDetailsDto>(
-                    b.inspectPartitionDetailsJson(project, partName),
+                    b.inspectPartitionEntryDetailsJson(project, fileName, inOutput),
                 )
             }
         }
@@ -720,13 +726,34 @@ class KitchenRepository(
         }
 
     override fun scanApks() {
-        val project = requireActiveProjectOrToast() ?: return
-        if (!apkScanLock.compareAndSet(false, true)) {
-            emitToast("正在扫描系统应用，请稍候")
-            return
+        val scanProject = requireActiveProjectOrToast() ?: return
+        val generation: Long
+        while (true) {
+            val state = _uiState.value
+            if (state.activeProject != scanProject) return
+            if (state.apkScanning) {
+                emitToast("正在扫描系统应用，请稍候")
+                return
+            }
+            val next = state.copy(apkScanning = true, apkScanGeneration = state.apkScanGeneration + 1)
+            if (_uiState.compareAndSet(state, next)) {
+                generation = next.apkScanGeneration
+                break
+            }
+        }
+        fun publish(result: ApkScanResultDto?): Boolean {
+            while (true) {
+                val state = _uiState.value
+                if (state.activeProject != scanProject || state.apkScanGeneration != generation) return false
+                val next = state.copy(
+                    apks = result?.items ?: state.apks,
+                    apkBackupCount = result?.backupCount ?: state.apkBackupCount,
+                    apkScanning = false,
+                )
+                if (_uiState.compareAndSet(state, next)) return true
+            }
         }
         scope.launch {
-            _uiState.update { it.copy(apkScanning = true) }
             try {
                 val b = ensureBridge()
                 val scanTaskId = "apk-${UUID.randomUUID().toString().take(8)}"
@@ -745,24 +772,16 @@ class KitchenRepository(
                     }
                 }
                 val res = json.decodeFromString<ApkScanResultDto>(
-                    b.scanApksJson(scanTaskId, project, cb),
+                    b.scanApksJson(scanTaskId, scanProject, cb),
                 )
-                _uiState.update {
-                    it.copy(
-                        apks = res.items,
-                        apkBackupCount = res.backupCount,
-                        apkScanning = false,
-                    )
-                }
+                if (!publish(res)) return@launch
                 appendLog("info", "APK 扫描完成: ${res.items.size} 个应用，备份 ${res.backupCount} 个")
                 emitToast("扫描到 ${res.items.size} 个系统应用")
             } catch (t: Throwable) {
                 val msg = formatError(t)
-                _uiState.update { it.copy(apkScanning = false) }
+                if (!publish(null)) return@launch
                 appendLog("error", "扫描 APK 失败: $msg")
                 emitToast("扫描 APK 失败: $msg")
-            } finally {
-                apkScanLock.set(false)
             }
         }
     }
@@ -781,6 +800,7 @@ class KitchenRepository(
                 )
                 val removedSet = relPaths.toSet()
                 _uiState.update { state ->
+                    if (state.activeProject != project) return@update state
                     state.copy(
                         apks = state.apks.filterNot { it.relPath in removedSet },
                         apkBackupCount = res.backupCount,
@@ -806,11 +826,11 @@ class KitchenRepository(
                 val res = json.decodeFromString<ApkMutationResultDto>(
                     b.restoreApksJson(project, relPaths),
                 )
-                _uiState.update { it.copy(apkBackupCount = res.backupCount) }
+                _uiState.update { if (it.activeProject == project) it.copy(apkBackupCount = res.backupCount) else it }
                 val msg = "已恢复 ${res.restored} 个备份应用"
                 appendLog("info", msg)
                 emitToast(msg)
-                if (res.restored > 0) {
+                if (res.restored > 0 && _uiState.value.activeProject == project) {
                     scanApks()
                 }
             } catch (t: Throwable) {
@@ -834,7 +854,7 @@ class KitchenRepository(
                     appendLog("info", "暂存检测 SAF 文件: ${source.displayName}")
                 }
                 val dto = json.decodeFromString<FileInspectResultDto>(
-                    b.inspectFileJson(source.path, computeSha256),
+                    b.inspectFileWithNameJson(source.path, source.displayName, computeSha256),
                 )
                 dto.copy(
                     fileName = source.displayName,
@@ -880,13 +900,13 @@ class KitchenRepository(
                         SafStorageBridge.openReadableSource(
                             context = appContext,
                             uri = uri,
-                            isCanceled = { canceled.get() },
+                            isCanceled = canceled,
                         )
                     } else {
                         val staged = SafStorageBridge.stageUriToTemp(
                             context = appContext,
                             uri = uri,
-                            isCanceled = { canceled.get() },
+                            isCanceled = canceled,
                         )
                         SafReadableSource(
                             path = staged.absolutePath,
@@ -904,6 +924,7 @@ class KitchenRepository(
                 val outDir = resolveToolOutputDir()
                 val outFile = File(outDir, cleanOutName)
                 updateProgress("合并 Sparse", 0, "正在合并 ${sources.size} 个分片...")
+                checkTaskCanceled(taskId)
                 val resJson = b.mergeSparse(
                     taskId = taskId,
                     inputs = sources.map { it.path },
@@ -929,7 +950,7 @@ class KitchenRepository(
             SafStorageBridge.openReadableSource(
                 context = appContext,
                 uri = uri,
-                isCanceled = { canceled.get() },
+                isCanceled = canceled,
             ) { copied, total ->
                 val pct = if (total > 0L) {
                     ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
@@ -944,14 +965,20 @@ class KitchenRepository(
                 val outDir = resolveToolOutputDir()
                 val outFile = File(outDir, cleanOutName)
                 updateProgress("裁剪 Raw", 0, "正在执行尾部零块裁剪...")
-                val resJson = b.trimRawImage(
-                    taskId = taskId,
-                    input = source.path,
-                    output = outFile.absolutePath,
-                    alignBytes = alignBytes.coerceAtLeast(0L).toULong(),
-                    callback = callback,
-                )
-                val res = json.decodeFromString<TrimRawResultDto>(resJson)
+                require(!outFile.exists() || !Files.isSameFile(File(source.path).toPath(), outFile.toPath())) {
+                    "输出文件与源镜像相同，请更换文件名"
+                }
+                val res = SafStorageBridge.writeAtomically(outFile, canceled) { temp ->
+                    checkTaskCanceled(taskId)
+                    val resJson = b.trimRawImage(
+                        taskId = taskId,
+                        input = source.path,
+                        output = temp.absolutePath,
+                        alignBytes = alignBytes.coerceAtLeast(0L).toULong(),
+                        callback = callback,
+                    )
+                    json.decodeFromString<TrimRawResultDto>(resJson)
+                }
                 "Raw 裁剪完成: ${outFile.name} (${formatBytes(res.oldBytes)} -> ${formatBytes(res.newBytes)})"
             }
         }
@@ -1021,23 +1048,20 @@ class KitchenRepository(
         flags: Int,
         outputFileName: String,
     ): Result<Pair<VbmetaInfoDto, String>> = withContext(Dispatchers.IO) {
-        var destFile: File? = null
         try {
             val b = ensureBridge()
             val cleanName = sanitizeOutputFileName(outputFileName, "vbmeta_patched.img")
-            val outDir = resolveToolOutputDir()
-            val target = File(outDir, cleanName)
-            destFile = target
-            // patchVbmetaFlagsJson mutates target in-place, so streaming directly to output avoids temp staging.
-            SafStorageBridge.copyUriToFile(appContext, uri, target)
-            val info = json.decodeFromString<VbmetaInfoDto>(
-                b.patchVbmetaFlagsJson(target.absolutePath, flags.toUInt()),
-            )
+            val target = File(resolveToolOutputDir(), cleanName)
+            val canceled = { !isActive }
+            val info = SafStorageBridge.stageAndCommitUri(appContext, uri, target, canceled) { temp ->
+                json.decodeFromString<VbmetaInfoDto>(
+                    b.patchVbmetaFlagsJson(temp.absolutePath, flags.toUInt()),
+                )
+            }
             refreshAllInternal(silent = true)
             appendLog("info", "已修补 VBMeta (${target.name}, flags=0x${flags.toString(16)})")
             Result.success(info to target.absolutePath)
         } catch (t: Throwable) {
-            runCatching { destFile?.delete() }
             Result.failure(t)
         }
     }
@@ -1061,36 +1085,30 @@ class KitchenRepository(
     private fun launchLongTask(
         title: String,
         initialStage: String = "准备中",
+        onNotStarted: () -> Unit = {},
         block: suspend (
             taskId: String,
             bridge: KitchenBridge,
-            canceled: AtomicBoolean,
+            canceled: () -> Boolean,
             callback: FfiProgressCallback,
             updateProgress: (stage: String, pct: Int?, message: String) -> Unit,
         ) -> String,
     ) {
-        if (!activeTaskLock.compareAndSet(false, true)) {
-            emitToast("已有任务正在运行，请等待完成或先取消")
-            return
-        }
-
-        val taskId = "task-${UUID.randomUUID().toString().take(8)}"
-        currentTaskCanceled.set(false)
-        currentTaskId = taskId
-
-        _uiState.update {
-            it.copy(
-                activeTask = ActiveTaskState(
-                    taskId = taskId,
-                    title = title,
-                    stage = initialStage,
-                    message = "准备执行...",
-                    progressPct = null,
-                    running = true,
-                    canceling = false,
-                    lastError = null,
-                ),
+        val taskId = "task-${UUID.randomUUID()}"
+        synchronized(taskControl) {
+            if (_uiState.value.activeTask.running) {
+                scope.launch { onNotStarted() }
+                emitToast("已有任务正在运行，请等待完成或先取消")
+                return
+            }
+            val task = ActiveTaskState(
+                taskId = taskId,
+                title = title,
+                stage = initialStage,
+                message = "准备执行...",
+                running = true,
             )
+            _uiState.update { it.copy(activeTask = task) }
         }
         appendLog("info", "启动任务: $title [$taskId]")
         KitchenForegroundService.start(appContext)
@@ -1144,91 +1162,54 @@ class KitchenRepository(
                 }
             }
 
-            try {
+            var started = false
+            val result = runCatching {
                 val b = ensureBridge()
-                val summary = block(taskId, b, currentTaskCanceled, ffiCallback, updateProgress)
-                appendLog("info", "任务完成: $summary")
-                _uiState.update {
-                    it.copy(
-                        activeTask = ActiveTaskState(
-                            taskId = taskId,
-                            title = title,
-                            stage = "已完成",
-                            message = summary,
-                            progressPct = 100,
-                            running = false,
-                            canceling = false,
-                            lastError = null,
-                        ),
-                    )
+                checkTaskCanceled(taskId)
+                started = true
+                block(taskId, b, { taskId in canceledTaskIds }, ffiCallback, updateProgress)
+            }
+            val error = result.exceptionOrNull()
+            val canceled = synchronized(taskControl) {
+                _uiState.update { state ->
+                    state.copy(activeTask = state.activeTask.copy(
+                        stage = "刷新工作区",
+                        message = "正在更新工程和产物列表",
+                        progressPct = null,
+                        finishing = true,
+                        canceling = false,
+                    ))
                 }
+                val requested = canceledTaskIds.remove(taskId)
+                error != null && (requested || error is FfiException.Canceled || error is CancellationException)
+            }
+            val summary = when {
+                canceled -> "已按请求取消"
+                error != null -> formatError(error)
+                else -> result.getOrThrow()
+            }
+            val finalTask = ActiveTaskState(
+                taskId = taskId,
+                title = title,
+                stage = if (canceled) "已取消" else if (error != null) "执行失败" else "已完成",
+                message = summary,
+                progressPct = if (error == null) 100 else null,
+                lastError = summary.takeIf { error != null && !canceled },
+            )
+            try {
+                if (!started) onNotStarted()
                 refreshAllInternal(silent = true)
-                emitToast(summary)
-                KitchenNotifications.notifyTaskFinished(
-                    context = appContext,
-                    title = title,
-                    summary = summary,
-                    success = true,
-                )
-            } catch (t: Throwable) {
-                val isCanceled = t is FfiException.Canceled ||
-                    t is CancellationException ||
-                    currentTaskCanceled.get()
-                if (isCanceled) {
-                    appendLog("warn", "任务已取消: $title")
-                    _uiState.update {
-                        it.copy(
-                            activeTask = ActiveTaskState(
-                                taskId = taskId,
-                                title = title,
-                                stage = "已取消",
-                                message = "已按请求取消",
-                                progressPct = null,
-                                running = false,
-                                canceling = false,
-                                lastError = null,
-                            ),
-                        )
-                    }
-                    refreshAllInternal(silent = true)
-                    emitToast("已取消: $title")
-                    KitchenNotifications.notifyTaskFinished(
-                        context = appContext,
-                        title = title,
-                        summary = "已由用户取消",
-                        success = false,
-                        canceled = true,
-                    )
-                } else {
-                    val errMsg = formatError(t)
-                    appendLog("error", "任务失败 ($title): $errMsg")
-                    _uiState.update {
-                        it.copy(
-                            activeTask = ActiveTaskState(
-                                taskId = taskId,
-                                title = title,
-                                stage = "执行失败",
-                                message = errMsg,
-                                progressPct = null,
-                                running = false,
-                                canceling = false,
-                                lastError = errMsg,
-                            ),
-                        )
-                    }
-                    refreshAllInternal(silent = true)
-                    emitToast("$title 失败: $errMsg")
-                    KitchenNotifications.notifyTaskFinished(
-                        context = appContext,
-                        title = title,
-                        summary = errMsg,
-                        success = false,
-                    )
+                val level = if (canceled) "warn" else if (error != null) "error" else "info"
+                appendLog(level, "${finalTask.stage} ($title): $summary")
+                emitToast(if (error == null) summary else "$title ${finalTask.stage}: $summary")
+                runCatching {
+                    KitchenNotifications.notifyTaskFinished(appContext, title, summary, result.isSuccess, canceled)
                 }
             } finally {
-                currentTaskId = null
-                currentTaskCanceled.set(false)
-                activeTaskLock.set(false)
+                synchronized(taskControl) {
+                    _uiState.update { it.copy(activeTask = finalTask) }
+                }
+                syncWidgetsAndTiles(force = true)
             }
         }
     }

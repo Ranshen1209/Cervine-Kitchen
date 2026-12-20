@@ -199,7 +199,7 @@ pub struct SuperPackConfig {
     pub partitions: Vec<(String, PathBuf)>,
     pub group_name: String,
     pub block_device_name: String,
-    /// Zero chooses the smallest MiB-aligned device fitting the layout.
+    /// Zero auto-sizes the device, reserving two full slots for physical A/B.
     pub super_size_bytes: u64,
     pub slot_mode: SuperSlotMode,
     pub sparse: bool,
@@ -651,14 +651,33 @@ fn layout(cfg: &SuperPackConfig, sink: &dyn ProgressSink) -> CkResult<(Vec<Part>
             }
         }
     }
+    // Physical A/B reserves equal budgets even when one group is empty.
+    // Explicit devices must fit the actual layout and both logical budgets.
+    // Auto-size also reserves the larger slot's alignment gaps in both slots.
+    let mut minimum = next;
+    if cfg.slot_mode == SuperSlotMode::Ab {
+        let mut slot_bytes = [0u64; 2];
+        for part in &parts {
+            let used = &mut slot_bytes[usize::from(part.group == 2)];
+            let bytes = if cfg.super_size_bytes == 0 {
+                aligned(part.size, ALIGNMENT)?
+            } else {
+                part.size
+            };
+            *used = add(*used, bytes)?;
+        }
+        // In liblp a zero maximum denotes an unlimited group.
+        let per_slot = aligned(slot_bytes[0].max(slot_bytes[1]).max(1), ALIGNMENT)?;
+        minimum = minimum.max(add(ALIGNMENT, mul(2, per_slot)?)?);
+    }
     let size = if cfg.super_size_bytes == 0 {
-        aligned(next, ALIGNMENT)?
+        aligned(minimum, ALIGNMENT)?
     } else {
         cfg.super_size_bytes
     };
-    if size < next || size % BLOCK != 0 || size > i64::MAX as u64 {
+    if size < minimum || size % BLOCK != 0 || size > i64::MAX as u64 {
         return Err(CkError::InvalidArgument(
-            "super capacity must be 4 KiB aligned and fit all partitions".into(),
+            "super capacity must be 4 KiB aligned and fit the requested slot layout".into(),
         ));
     }
     Ok((parts, size))
@@ -715,6 +734,11 @@ fn prefix(cfg: &SuperPackConfig, parts: &[Part], size: u64) -> CkResult<Vec<u8>>
     groups.write_u32::<Le>(0)?;
     groups.write_u64::<Le>(0)?;
     let suffixes: &[&str] = if slots == 2 { &[""] } else { &["_a", "_b"] };
+    let usable = size - ALIGNMENT;
+    let group_max = match cfg.slot_mode {
+        SuperSlotMode::Ab => usable / (2 * ALIGNMENT) * ALIGNMENT,
+        SuperSlotMode::AOnly | SuperSlotMode::VirtualAb => usable,
+    };
     for suffix in suffixes {
         let name = format!("{}{suffix}", cfg.group_name);
         if name == "default" {
@@ -722,7 +746,7 @@ fn prefix(cfg: &SuperPackConfig, parts: &[Part], size: u64) -> CkResult<Vec<u8>>
         }
         write_name(groups, &name)?;
         groups.write_u32::<Le>(0)?;
-        groups.write_u64::<Le>(size - ALIGNMENT)?;
+        groups.write_u64::<Le>(group_max)?;
     }
     devices.write_u64::<Le>(ALIGNMENT / SECTOR)?;
     devices.write_u32::<Le>(ALIGNMENT as u32)?;

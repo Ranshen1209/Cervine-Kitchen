@@ -9,6 +9,10 @@ mod pack;
 pub use pack::{pack_erofs_builtin, ErofsCompression, ErofsCompressionOptions, ErofsPackOptions};
 
 const MAGIC: u32 = 0xe0f5e1e2;
+const XATTR_PREFIXES: u32 = 0x40;
+const PLAIN_XATTR_PFX: u32 = 0x10;
+const LONG_PREFIX: u8 = 0x80;
+const SECURITY: u8 = 6;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErofsSuperblockInfo {
     pub magic: u32,
@@ -27,6 +31,7 @@ struct Erofs {
     image: Image,
     info: ErofsSuperblockInfo,
     bs: u64,
+    prefixes: Vec<Vec<u8>>,
 }
 struct Inode {
     layout: u16,
@@ -34,19 +39,33 @@ struct Inode {
     tail: u64,
 }
 
-fn xattr(b: &[u8], meta: &mut Meta) -> CkResult<usize> {
+fn xattr(b: &[u8], meta: &mut Meta, prefixes: &[Vec<u8>]) -> CkResult<usize> {
     let h = field(b, 0, 4)?;
     let n = h[0] as usize;
     let v = u16at(h, 2) as usize;
     let name = field(b, 4, n)?;
     let value = field(b, 4 + n, v)?;
-    if h[1] == 6 {
+    if h[1] & LONG_PREFIX != 0 {
+        let prefix = prefixes
+            .get((h[1] & !LONG_PREFIX) as usize)
+            .ok_or_else(|| invalid("missing EROFS xattr prefix"))?;
+        let (&base, infix) = prefix
+            .split_first()
+            .ok_or_else(|| invalid("empty EROFS prefix"))?;
+        check(
+            infix.len() + name.len() <= 255,
+            "oversized EROFS xattr name",
+        )?;
+        if base == SECURITY {
+            meta.security(&[infix, name].concat(), value)?;
+        }
+    } else if h[1] == SECURITY {
         meta.security(name, value)?;
     }
     Ok((4 + n + v).next_multiple_of(4))
 }
 impl Erofs {
-    fn open(path: &Path) -> CkResult<Self> {
+    fn open(path: &Path, sink: &dyn ProgressSink) -> CkResult<Self> {
         let mut image = Image::open(path)?;
         let sb = image.read(1024, 128)?;
         check(u32at(&sb, 0) == MAGIC, "bad EROFS magic")?;
@@ -91,7 +110,65 @@ impl Erofs {
                 "EROFS superblock checksum mismatch",
             )?;
         }
-        Ok(Self { image, info, bs })
+        let mut fs = Self {
+            image,
+            info,
+            bs,
+            prefixes: Vec::new(),
+        };
+        if fs.info.feature_incompat & XATTR_PREFIXES != 0 && sb[91] != 0 {
+            fs.read_prefixes(&sb, sink)?;
+        }
+        Ok(fs)
+    }
+    fn read_prefixes(&mut self, sb: &[u8], sink: &dyn ProgressSink) -> CkResult<()> {
+        let count = sb[91] as usize;
+        check(count <= 128, "too many EROFS xattr prefixes")?;
+        let start = u64::from(u32at(sb, 92)) * 4;
+        let packed = u64at(sb, 96);
+        // Each 4-byte-aligned record has a u16 length, a namespace byte,
+        // and up to 255 bytes of the name following that namespace.
+        let max_len = count as u64 * 260;
+        let (data, mut pos) = if packed != 0 && self.info.feature_compat & PLAIN_XATTR_PFX == 0 {
+            let (meta, inode) = self.inode(packed)?;
+            check(start < meta.size, "invalid EROFS packed prefix offset")?;
+            if inode.layout == 0 {
+                let offset = add(u64::from(inode.addr) * self.bs, start)?;
+                (
+                    self.image
+                        .read(offset, max_len.min(meta.size - start) as usize)?,
+                    0,
+                )
+            } else {
+                // Bound buffered decoding in the same way as directory data.
+                if meta.size > 64 * 1024 * 1024 {
+                    return Err(unsupported("EROFS encoded prefix inode exceeds 64 MiB"));
+                }
+                let mut bytes = Vec::new();
+                self.data(&inode, &meta, &mut bytes, sink)?;
+                check(
+                    bytes.len() as u64 == meta.size,
+                    "short EROFS packed prefix inode",
+                )?;
+                (bytes, start as usize)
+            }
+        } else {
+            let remaining = self
+                .image
+                .len
+                .checked_sub(start)
+                .ok_or_else(|| invalid("bad EROFS prefix offset"))?;
+            (self.image.read(start, remaining.min(max_len) as usize)?, 0)
+        };
+        for _ in 0..count {
+            let len = u16at(field(&data, pos, 2)?, 0) as usize;
+            check((1..=256).contains(&len), "invalid EROFS prefix length")?;
+            let record = field(&data, pos + 2, len)?;
+            check(record[0] & LONG_PREFIX == 0, "nested EROFS prefix")?;
+            self.prefixes.push(record.to_vec());
+            pos = (pos + 2 + len).next_multiple_of(4);
+        }
+        Ok(())
     }
     fn attrs(&mut self, addr: u64, len: usize, meta: &mut Meta) -> CkResult<()> {
         if len == 0 {
@@ -105,11 +182,11 @@ impl Erofs {
             let entry = self
                 .image
                 .read(offset, 4 + h[0] as usize + u16at(&h, 2) as usize)?;
-            xattr(&entry, meta)?;
+            xattr(&entry, meta, &self.prefixes)?;
         }
         let mut p = 12 + 4 * shared;
         while p < len {
-            p += xattr(&b[p..], meta)?;
+            p += xattr(&b[p..], meta, &self.prefixes)?;
         }
         check(p == len, "bad EROFS xattr alignment")
     }
@@ -257,7 +334,7 @@ impl Filesystem for Erofs {
     }
 }
 pub fn inspect_erofs(path: &Path) -> CkResult<ErofsSuperblockInfo> {
-    Ok(Erofs::open(path)?.info)
+    Ok(Erofs::open(path, &ck_common::NoopSink::new())?.info)
 }
 pub fn extract_erofs(
     img_path: &Path,
@@ -266,7 +343,7 @@ pub fn extract_erofs(
     partition_name: &str,
     sink: &dyn ProgressSink,
 ) -> CkResult<ExtractSummary> {
-    let mut fs = Erofs::open(img_path)?;
+    let mut fs = Erofs::open(img_path, sink)?;
     let root = fs.info.root_nid;
     let size = fs.image.len;
     extract(

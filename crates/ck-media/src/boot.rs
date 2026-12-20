@@ -70,6 +70,8 @@ struct BootMetaFile {
     legacy_dt_size: u32,
     signature_size: u32,
     mtk_outer_header_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtk_outer_header_hex: Option<String>,
     vendor_ramdisk_table: Vec<VendorRamdiskEntryMeta>,
 }
 
@@ -316,9 +318,7 @@ fn parse_android_boot<'a>(
         let ramdisk = slice_section(data, ramdisk_off, ramdisk_size as usize, "ramdisk")?;
 
         let sig_off = align_usize(ramdisk_off.saturating_add(ramdisk_size as usize), page_size)?;
-        let signature = if signature_size > 0
-            && sig_off.saturating_add(signature_size as usize) <= data.len()
-        {
+        let signature = if signature_size > 0 {
             slice_section(data, sig_off, signature_size as usize, "signature")?
         } else {
             &[]
@@ -359,6 +359,7 @@ fn parse_android_boot<'a>(
             id_hash_algo: "sha256".to_string(),
             legacy_dt_size: 0,
             signature_size: signature.len() as u32,
+            mtk_outer_header_hex: None,
             mtk_outer_header_name,
             vendor_ramdisk_table: Vec::new(),
         };
@@ -526,6 +527,7 @@ fn parse_android_boot<'a>(
         id_hash_algo,
         legacy_dt_size,
         signature_size: 0,
+        mtk_outer_header_hex: None,
         mtk_outer_header_name,
         vendor_ramdisk_table: Vec::new(),
     };
@@ -711,6 +713,7 @@ fn parse_vendor_boot<'a>(
         id_hash_algo: "sha256".to_string(),
         legacy_dt_size: 0,
         signature_size: 0,
+        mtk_outer_header_hex: None,
         mtk_outer_header_name,
         vendor_ramdisk_table,
     };
@@ -746,7 +749,10 @@ pub fn unpack_boot(
     sink.check_canceled()?;
     sink.progress(Some(5.0), "Reading boot image");
     let data = fs::read(src)?;
-    let parsed = parse_boot_bytes(&data)?;
+    let mut parsed = parse_boot_bytes(&data)?;
+    if parsed.meta.mtk_outer_header_name.is_some() {
+        parsed.meta.mtk_outer_header_hex = Some(hex::encode(&data[..MTK_HEADER_SIZE]));
+    }
 
     fs::create_dir_all(out_dir)?;
 
@@ -965,13 +971,22 @@ pub fn repack_boot(
     if let Some(ref mtk_name) = meta.mtk_outer_header_name {
         let mut wrapped = Vec::with_capacity(MTK_HEADER_SIZE + image.len());
         let mut mtk_hdr = [0xffu8; MTK_HEADER_SIZE];
-        mtk_hdr[0..4].copy_from_slice(&MTK_MAGIC.to_le_bytes());
+        if let Some(raw) = &meta.mtk_outer_header_hex {
+            hex::decode_to_slice(raw, &mut mtk_hdr)
+                .map_err(|_| CkError::invalid_format("boot", "invalid MTK header bytes"))?;
+            if !has_mtk_prefix(&mtk_hdr) {
+                return Err(CkError::invalid_format("boot", "invalid MTK header magic"));
+            }
+        } else {
+            // Older metadata only stored the name.
+            mtk_hdr[0..4].copy_from_slice(&MTK_MAGIC.to_le_bytes());
+            mtk_hdr[8..40].fill(0);
+            write_fixed_str(&mut mtk_hdr[8..40], mtk_name);
+        }
         let payload_len = u32::try_from(image.len()).map_err(|_| {
             CkError::InvalidArgument("boot image exceeds 4 GiB for MTK header".to_string())
         })?;
         mtk_hdr[4..8].copy_from_slice(&payload_len.to_le_bytes());
-        mtk_hdr[8..40].fill(0);
-        write_fixed_str(&mut mtk_hdr[8..40], mtk_name);
         wrapped.extend_from_slice(&mtk_hdr);
         wrapped.extend_from_slice(&image);
         image = wrapped;
@@ -1161,6 +1176,11 @@ fn repack_vendor_boot(unpacked_dir: &Path, meta: &BootMetaFile) -> CkResult<Vec<
                 &entry.compression,
             )?;
 
+            if entry.raw_size > 0 && blob.is_empty() {
+                return Err(CkError::NotFound(format!(
+                    "missing or empty {dir_name} / {cpio_name}"
+                )));
+            }
             let offset = vendor_ramdisk.len() as u32;
             let size = blob.len() as u32;
             vendor_ramdisk.extend_from_slice(&blob);
@@ -1289,6 +1309,7 @@ mod tests {
             id_hash_algo: "sha1".to_string(),
             legacy_dt_size: 0,
             signature_size: 0,
+            mtk_outer_header_hex: None,
             mtk_outer_header_name: None,
             vendor_ramdisk_table: Vec::new(),
         };
@@ -1372,6 +1393,7 @@ mod tests {
             id_hash_algo: "sha256".to_string(),
             legacy_dt_size: 0,
             signature_size: sig.len() as u32,
+            mtk_outer_header_hex: None,
             mtk_outer_header_name: None,
             vendor_ramdisk_table: Vec::new(),
         };
@@ -1393,6 +1415,17 @@ mod tests {
         assert_eq!(built.ramdisk_compression, "lz4_legacy");
         assert_eq!(built.os_version, "15.0.0");
         assert_eq!(built.os_patch_level, "2026-02");
+
+        let mut truncated = fs::read(&boot_img).unwrap();
+        let sig_start = truncated
+            .windows(sig.len())
+            .rposition(|part| part == sig)
+            .unwrap();
+        truncated.truncate(sig_start + sig.len() - 1);
+        assert!(matches!(
+            parse_boot_bytes(&truncated),
+            Err(CkError::InvalidFormat { .. })
+        ));
 
         let unpacked = tmp.path().join("unpacked_v4");
         unpack_boot(&boot_img, &unpacked, true, &sink).expect("unpack v4");
@@ -1448,6 +1481,7 @@ mod tests {
             id_hash_algo: "sha256".to_string(),
             legacy_dt_size: 0,
             signature_size: 0,
+            mtk_outer_header_hex: None,
             mtk_outer_header_name: None,
             vendor_ramdisk_table: vec![
                 VendorRamdiskEntryMeta {
@@ -1512,6 +1546,11 @@ mod tests {
             fs::read(&vb_img).expect("orig"),
             fs::read(&repacked).expect("repacked")
         );
+        fs::remove_dir_all(unpacked.join("vendor_ramdisk_01")).unwrap();
+        fs::remove_file(unpacked.join("vendor_ramdisk_01.cpio")).unwrap();
+        assert!(
+            matches!(repack_boot(&unpacked,&repacked,&sink),Err(CkError::NotFound(msg)) if msg.contains("vendor_ramdisk_01"))
+        );
     }
 
     #[test]
@@ -1549,6 +1588,7 @@ mod tests {
             id_hash_algo: "sha1".to_string(),
             legacy_dt_size: 0,
             signature_size: 0,
+            mtk_outer_header_hex: None,
             mtk_outer_header_name: Some("BOOTIMG".to_string()),
             vendor_ramdisk_table: Vec::new(),
         };
@@ -1569,6 +1609,11 @@ mod tests {
         assert_eq!(built.header_version, 0);
         assert_eq!(built.ramdisk_compression, "cpio");
 
+        let mut image = fs::read(&img).unwrap();
+        for (i, byte) in image[20..MTK_HEADER_SIZE].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        fs::write(&img, &image).unwrap();
         let unpacked = tmp.path().join("unpacked_mtk");
         unpack_boot(&img, &unpacked, true, &sink).expect("unpack mtk");
         let img2 = tmp.path().join("mtk_boot_2.img");
@@ -1578,6 +1623,15 @@ mod tests {
             fs::read(&img2).expect("repacked")
         );
 
+        fs::write(unpacked.join("kernel"), vec![1; 32768]).unwrap();
+        repack_boot(&unpacked, &img2, &sink).unwrap();
+        let resized = fs::read(&img2).unwrap();
+        assert_ne!(resized.len(), image.len());
+        assert_eq!(
+            &resized[4..8],
+            &((resized.len() - MTK_HEADER_SIZE) as u32).to_le_bytes()
+        );
+        assert_eq!(&resized[8..MTK_HEADER_SIZE], &image[8..MTK_HEADER_SIZE]);
         assert!(parse_boot_bytes(b"SHORT").is_err());
         assert!(parse_boot_bytes(&[0u8; 4096]).is_err());
     }

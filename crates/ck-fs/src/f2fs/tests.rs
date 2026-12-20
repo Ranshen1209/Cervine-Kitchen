@@ -200,6 +200,36 @@ fn fixture(path: &Path) -> CkResult<()> {
 }
 
 #[test]
+fn compressed_file_without_cluster_marker_is_rejected() -> CkResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let img = tmp.path().join("compressed.img");
+    fixture(&img)?;
+    for flagged in [true, false] {
+        let out = tmp.path().join(flagged.to_string());
+        let mut file = node(7, 7, 0x81a4, EXTRA_ATTR, 924 * 4096);
+        put16(&mut file, ADDRS, 36);
+        if flagged {
+            put32(&mut file, 80, F2FS_COMPR_FL);
+        } else {
+            put64(&mut file, ADDRS + 24, 1);
+        }
+        file[ADDRS + 33] = 2;
+        put32(&mut file, NIDS, 9);
+        write_block(
+            &mut fs::OpenOptions::new().write(true).open(&img)?,
+            4100,
+            &file,
+        )?;
+        assert!(matches!(
+            extract_f2fs(&img, &out, tmp.path(), "p", &NoopSink::new()),
+            Err(ck_common::CkError::Unsupported(msg)) if msg.contains("compressed F2FS")
+        ));
+        assert!(!out.join("dir/block").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_roundtrip() -> CkResult<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path();

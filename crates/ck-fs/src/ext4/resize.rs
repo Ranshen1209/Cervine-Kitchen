@@ -80,13 +80,18 @@ pub(super) fn group_crc(uuid: &[u8; 16], group: u32, gd: &[u8]) -> u16 {
     crc16(crc16(seed, &gd[..30]), &gd[32..])
 }
 
+const SPARSE_SUPER2: u32 = 0x0200;
+
 impl Ext {
+    fn backup_groups(&self) -> [u32; 2] {
+        [u32at(&self.sb, 588), u32at(&self.sb, 592)]
+    }
     fn backup(&self, g: u64) -> bool {
         if g == 0 {
             return true;
         }
-        if self.info.feature_compat & 0x200 != 0 {
-            return [u32at(&self.sb, 588), u32at(&self.sb, 592)].contains(&(g as u32));
+        if self.info.feature_compat & SPARSE_SUPER2 != 0 {
+            return self.backup_groups().contains(&(g as u32));
         }
         if self.info.feature_ro_compat & 1 == 0 || g == 1 {
             return true;
@@ -252,6 +257,16 @@ pub fn resize_ext4(img_path: &Path, new_size_bytes: u64, sink: &dyn ProgressSink
     }
     let old_n = (old - fs.first).div_ceil(fs.bpg);
     let new_n = (new - fs.first).div_ceil(fs.bpg);
+    if old_n != new_n && fs.info.feature_compat & SPARSE_SUPER2 != 0 {
+        let backups = fs.backup_groups();
+        // Growing past the first two groups can create a backup, or move
+        // an existing second backup to the new last group.
+        if backups.iter().any(|&g| u64::from(g) >= new_n)
+            || (new_n > old_n && (old_n < 3 || backups[1] != 0))
+        {
+            return Err(unsupported("EXT sparse_super2 backup relocation"));
+        }
+    }
     let gdt = mul(old_n, fs.ds as u64)?.div_ceil(bs);
     check(
         gdt == mul(new_n, fs.ds as u64)?.div_ceil(bs),

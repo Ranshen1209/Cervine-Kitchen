@@ -34,10 +34,18 @@ object KitchenDocumentPathGuard {
         if (!isWithinRoot(rootCanonical, targetCanonical)) {
             throw SecurityException("Path escapes workspace root: ${target.path}")
         }
-        if (targetCanonical == rootCanonical) {
+        if (targetCanonical == rootCanonical && !Files.isSymbolicLink(target.toPath())) {
             return ROOT_DOC_ID
         }
-        val rel = targetCanonical.relativeTo(rootCanonical).path.replace(File.separatorChar, '/')
+        // Keep the entry's own name even when it links to another file in this workspace.
+        val parent = target.absoluteFile.parentFile?.canonicalFile
+            ?: throw SecurityException("Invalid document parent")
+        val entry = File(parent, target.name)
+        val rel = entry.relativeTo(rootCanonical).path.replace(File.separatorChar, '/')
+        return encodeExistingRelativePath(rel)
+    }
+
+    internal fun encodeExistingRelativePath(rel: String): String {
         validateRelativeSegments(rel)
         return ROOT_DOC_ID + rel
     }
@@ -146,12 +154,15 @@ object KitchenDocumentPathGuard {
             throw SecurityException("Workspace root cannot be renamed")
         }
         val rootCanonical = workRoot.canonicalFile
-        val source = resolveExisting(rootCanonical, documentId)
-        val parentCanonical = source.parentFile?.canonicalFile
+        val segments = parseDocumentIdSegments(documentId)
+        val entry = walkAndVerifySegments(rootCanonical, segments, documentId)
+        if (!entry.exists()) throw FileNotFoundException("Document does not exist: $documentId")
+        val parentCanonical = entry.parentFile?.canonicalFile
             ?: throw SecurityException("Invalid parent for $documentId")
         if (!isWithinRoot(rootCanonical, parentCanonical)) {
             throw SecurityException("Parent escapes workspace root: $documentId")
         }
+        val source = File(parentCanonical, entry.name)
         val cleanName = validateChildName(newDisplayName)
         val target = File(parentCanonical, cleanName)
         verifyNoSymlinkEscape(rootCanonical, target)
@@ -221,7 +232,7 @@ object KitchenDocumentPathGuard {
     ): String? {
         return runCatching {
             val rootCanonical = workRoot.canonicalFile
-            val childName = validateChildName(child.name)
+            val childName = validateRelativeSegments(child.name).single()
             verifyNoSymlinkEscape(rootCanonical, child)
             val childCanonical = child.canonicalFile
             if (!isWithinRoot(rootCanonical, childCanonical) || !childCanonical.exists()) {
@@ -229,7 +240,7 @@ object KitchenDocumentPathGuard {
             }
             val parentSegments = parseDocumentIdSegments(parentDocumentId)
             val fullSegments = parentSegments + childName
-            ROOT_DOC_ID + fullSegments.joinToString("/")
+            encodeExistingRelativePath(fullSegments.joinToString("/"))
         }.getOrNull()
     }
 

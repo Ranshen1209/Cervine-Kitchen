@@ -170,7 +170,7 @@ class KitchenModelsTest {
             }
         """.trimIndent()
         val calc = json.decodeFromString<ByteCalcResultDto>(bytePayload)
-        assertEquals(9126805504L, calc.bytes)
+        assertEquals(9126805504uL, calc.bytes)
         assertEquals("0x220000000", calc.hex)
         assertTrue(calc.formattedTable.contains("9126805504"))
 
@@ -189,14 +189,46 @@ class KitchenModelsTest {
         """.trimIndent()
         val vbmeta = json.decodeFromString<VbmetaInfoDto>(vbmetaPayload)
         assertEquals("AVB0", vbmeta.magic)
-        assertEquals(1, vbmeta.libavbVersionMajor)
-        assertEquals(2, vbmeta.libavbVersionMinor)
-        assertEquals(2, vbmeta.algorithmType)
-        assertEquals(17L, vbmeta.rollbackIndex)
-        assertEquals(3, vbmeta.flags)
+        assertEquals(1u, vbmeta.libavbVersionMajor)
+        assertEquals(2u, vbmeta.libavbVersionMinor)
+        assertEquals(2u, vbmeta.algorithmType)
+        assertEquals(17uL, vbmeta.rollbackIndex)
+        assertEquals(3u, vbmeta.flags)
         assertEquals("avbtool 1.2.0", vbmeta.releaseString)
         assertTrue(vbmeta.hashtreeDisabled)
         assertTrue(vbmeta.verificationDisabled)
+    }
+
+    @Test
+    fun unsignedToolValuesPreserveTheirFullRange() {
+        val calc = json.decodeFromString<ByteCalcResultDto>(
+            """{"bytes":18446744073709551615,"aligned4k":9223372036854775808,"aligned1m":9223372036854775808,
+                "sectors512":18446744073709551615,"blocks4k":18446744073709551615}""",
+        )
+        assertEquals(ULong.MAX_VALUE, calc.bytes)
+        assertEquals(1uL shl 63, calc.aligned4k)
+        assertEquals(calc.aligned4k, calc.aligned1m)
+        assertEquals(ULong.MAX_VALUE, calc.sectors512)
+        assertEquals(ULong.MAX_VALUE, calc.blocks4k)
+        val vbmeta = json.decodeFromString<VbmetaInfoDto>(
+            """{"flags":4294967295,"libavb_version_major":2147483648,"libavb_version_minor":4294967295,
+                "algorithm_type":4294967295,"rollback_index":18446744073709551615}""",
+        )
+        assertEquals(UInt.MAX_VALUE, vbmeta.flags)
+        assertEquals(1u shl 31, vbmeta.libavbVersionMajor)
+        assertEquals(UInt.MAX_VALUE, vbmeta.libavbVersionMinor)
+        assertEquals(UInt.MAX_VALUE, vbmeta.algorithmType)
+        assertEquals(ULong.MAX_VALUE, vbmeta.rollbackIndex)
+        assertEquals(vbmeta, json.decodeFromString<VbmetaInfoDto>(json.encodeToString(vbmeta)))
+    }
+
+    @Test
+    fun mpkCompressedBytesDistinguishUnknownAndZero() {
+        val mpk = json.decodeFromString<MpkInspectResultDto>(
+            """{"entries":[{"path":"a"},{"path":"b","compressedBytes":null},
+                {"path":"c","compressedBytes":0},{"path":"d","compressedBytes":8192}]}""",
+        )
+        assertEquals(listOf(null, null, 0L, 8192L), mpk.entries.map { it.compressedBytes })
     }
 
     @Test

@@ -390,6 +390,162 @@ fn source_copy_requires_explicit_old_image() -> CkResult<()> {
 }
 
 #[test]
+fn verity_and_fec_are_inspectable_but_require_reconstruction() -> CkResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("payload.bin");
+    let out = dir.path().join("system.img");
+    let sink = NoopSink::new();
+    for (tree, fec, reason) in [(1, 0, "verity"), (0, 1, "FEC"), (0, 0, "")] {
+        let p = [
+            bytes(1, b"system"),
+            bytes(7, &number(1, (3 * BS) as u64)),
+            extent(10, 0, 1),
+            extent(11, 1, tree),
+            bytes(12, b"sha256"),
+            bytes(13, &[0, 255]),
+            extent(14, 0, 2),
+            extent(15, 2, fec),
+            number(16, 3),
+        ]
+        .concat();
+        archive(
+            &path,
+            &[bytes(13, &p), part("boot", &[], &[])].concat(),
+            &[],
+        )?;
+        let info = inspect_payload(&path)?;
+        let parsed = &info.partitions[0];
+        assert_eq!(parsed.hash_tree_data_extent.map(|e| e.num_blocks), Some(1));
+        assert_eq!(parsed.hash_tree_algorithm.as_deref(), Some("sha256"));
+        assert_eq!(parsed.hash_tree_salt, Some(vec![0, 255]));
+        assert_eq!(parsed.fec_data_extent.map(|e| e.num_blocks), Some(2));
+        assert_eq!(parsed.fec_roots, Some(3));
+        fs::write(&out, b"original")?;
+        let result = extract_payload_partitions(&path, dir.path(), None, false, &sink);
+        if reason.is_empty() {
+            result?;
+            assert_eq!(fs::read(&out)?, vec![0; 3 * BS]);
+        } else {
+            assert!(matches!(result, Err(CkError::Unsupported(msg)) if msg.contains(reason)));
+            assert_eq!(fs::read(&out)?, b"original");
+            extract_payload_partitions(&path, dir.path(), Some(&["boot".into()]), true, &sink)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn source_copy_checks_whole_old_image_even_outside_copied_blocks() -> CkResult<()> {
+    let dir = tempfile::tempdir()?;
+    let payload = dir.path().join("payload.bin");
+    let out = dir.path().join("out");
+    let sink = NoopSink::new();
+    let old = [vec![1; BS], vec![2; BS], vec![3; BS]].concat();
+    let source = dir.path().join("system.img");
+    let extract = |verify| {
+        extract_payload_partitions_with_source(
+            &payload,
+            &out,
+            Some(dir.path()),
+            None,
+            verify,
+            &sink,
+        )
+    };
+    for info in [number(1, old.len() as u64), bytes(2, &sha256_bytes(&old))] {
+        let mut p = [bytes(1, b"system"), bytes(6, &info)].concat();
+        for block in 0..2 {
+            p.extend(bytes(
+                8,
+                &[number(1, 4), extent(4, block, 1), extent(6, block, 1)].concat(),
+            ));
+        }
+        archive(&payload, &bytes(13, &p), &[])?;
+        fs::write(&source, &old)?;
+        let target = extract(true)?.remove(0);
+        assert_eq!(fs::read(&target)?, &old[..2 * BS]);
+        fs::write(&target, b"original")?;
+        let mut bad = old.clone();
+        if info == number(1, old.len() as u64) {
+            bad.push(0);
+        } else {
+            bad[2 * BS] ^= 1;
+        }
+        fs::write(&source, bad)?;
+        assert!(matches!(extract(true), Err(CkError::Integrity(_))));
+        assert_eq!(fs::read(&target)?, b"original");
+        extract(false)?;
+        assert_eq!(fs::read(&target)?, &old[..2 * BS]);
+    }
+    Ok(())
+}
+
+#[test]
+fn holes_consume_stream_bytes_without_physical_offsets() -> CkResult<()> {
+    let dir = tempfile::tempdir()?;
+    let payload = dir.path().join("payload.bin");
+    let sink = NoopSink::new();
+    let data = [vec![1; BS], vec![2; BS], vec![3; BS], vec![4; BS]].concat();
+    let dst = [
+        extent(6, u64::MAX, 1),
+        extent(6, 1, 1),
+        extent(6, u64::MAX, 1),
+        extent(6, 0, 1),
+    ]
+    .concat();
+    let op = replacement(0, 0, &data, dst.clone());
+    let p = [bytes(1, b"boot"), bytes(8, &op)].concat();
+    archive(&payload, &bytes(13, &p), &data)?;
+    assert_eq!(
+        inspect_payload(&payload)?.partitions[0].size,
+        (2 * BS) as u64
+    );
+    let paths = extract_payload_partitions(&payload, dir.path(), None, true, &sink)?;
+    assert_eq!(fs::read(&paths[0])?, [vec![4; BS], vec![2; BS]].concat());
+    let truncated = replacement(0, 0, &data[..3 * BS], dst);
+    archive(
+        &payload,
+        &part("boot", &data[..2 * BS], &[truncated]),
+        &data[..3 * BS],
+    )?;
+    assert!(extract_payload_partitions(&payload, dir.path(), None, false, &sink).is_err());
+    assert!(Extent {
+        start_block: u64::MAX,
+        num_blocks: u64::MAX
+    }
+    .bounds(BS as u32)
+    .is_err());
+
+    fs::write(dir.path().join("vendor.img"), &data[..BS])?;
+    let expected = [vec![0; BS], vec![1; BS]].concat();
+    let op = [
+        number(1, 4),
+        extent(4, u64::MAX, 1),
+        extent(4, 0, 1),
+        extent(6, 0, 2),
+        bytes(9, &sha256_bytes(&expected)),
+    ]
+    .concat();
+    let p = [
+        bytes(1, b"vendor"),
+        bytes(6, &number(1, BS as u64)),
+        bytes(8, &op),
+    ]
+    .concat();
+    archive(&payload, &bytes(13, &p), &[])?;
+    let paths = extract_payload_partitions_with_source(
+        &payload,
+        &dir.path().join("out"),
+        Some(dir.path()),
+        None,
+        true,
+        &sink,
+    )?;
+    assert_eq!(fs::read(&paths[0])?, expected);
+    Ok(())
+}
+
+#[test]
 fn bounds_paths_and_decoded_lengths() -> CkResult<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("payload.bin");
@@ -402,7 +558,7 @@ fn bounds_paths_and_decoded_lengths() -> CkResult<()> {
         part(
             "boot",
             &data,
-            &[replacement(0, 0, &data, extent(6, u64::MAX, 1))],
+            &[replacement(0, 0, &data, extent(6, u64::MAX - 1, 2))],
         ),
         part("boot", &data, &[replacement(0, 0, &data, extent(6, 1, 1))]),
         [

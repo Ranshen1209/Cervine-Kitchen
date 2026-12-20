@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Version tag (e.g. v0.2.0)'
+        description: 'Version tag (e.g. v0.3.0)'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.3.0'
 
 permissions:
   contents: write
@@ -18,8 +18,78 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-version:
+    name: Verify Release Version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify release tag matches Cargo.toml and Android Gradle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          TRIGGER_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          trigger_ref = os.environ.get("TRIGGER_REF", "")
+          release_tag = os.environ["RELEASE_TAG"]
+
+          with Path("Cargo.toml").open("rb") as fh:
+              cargo_version = tomllib.load(fh)["workspace"]["package"]["version"]
+
+          gradle_text = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          gradle_matches = re.findall(
+              r'^\s*versionName\s*=\s*"([^"]+)"',
+              gradle_text,
+              flags=re.MULTILINE,
+          )
+          if len(gradle_matches) != 1:
+              print(
+                  f"::error::Expected exactly one versionName in android/app/build.gradle.kts, found {gradle_matches!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          android_version = gradle_matches[0]
+
+          print(
+              f"Release tag={release_tag}, Cargo.toml={cargo_version}, "
+              f"android/app/build.gradle.kts={android_version}"
+          )
+
+          if trigger_ref.startswith("refs/tags/v"):
+              expected = release_tag.removeprefix("v")
+              mismatches = []
+              if cargo_version != expected:
+                  mismatches.append(f"Cargo.toml [workspace.package].version={cargo_version!r}")
+              if android_version != expected:
+                  mismatches.append(f"android/app/build.gradle.kts versionName={android_version!r}")
+              if mismatches:
+                  detail = "; ".join(mismatches)
+                  print(
+                      f"::error::Release tag {release_tag!r} (expected {expected!r}) does not match: {detail}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Version check passed: tag {release_tag} matches Cargo.toml and Android Gradle ({expected}).")
+          elif release_tag.startswith("v"):
+              expected = release_tag.removeprefix("v")
+              if cargo_version != expected or android_version != expected:
+                  print(
+                      f"::warning::Manual workflow_dispatch release_tag={release_tag!r} (expected {expected!r}) "
+                      f"differs from Cargo.toml={cargo_version!r} or Android versionName={android_version!r}."
+                  )
+          PY
+
   build-windows:
     name: Build Windows (x64)
+    needs: [verify-version]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -78,6 +148,7 @@ jobs:
 
   build-macos:
     name: Build macOS (arm64)
+    needs: [verify-version]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -124,6 +195,7 @@ jobs:
 
   build-android:
     name: Build Android (arm64-v8a)
+    needs: [verify-version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -145,13 +217,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$HOME/Android/Sdk}"
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            NDK_DIR="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+            NDK_DIR="$(find "${SDK_ROOT}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
-            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+            set +o pipefail
+            sdk_status=0
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null || sdk_status=${PIPESTATUS[1]}
+            set -o pipefail
+            if [ "$sdk_status" -ne 0 ]; then
+              echo "::error::sdkmanager failed to install ndk;27.2.12479018 (exit $sdk_status)" >&2
+              exit "$sdk_status"
+            fi
+            NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
           fi
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK_DIR"
@@ -169,7 +249,14 @@ jobs:
           set -euo pipefail
           if [ -n "$KEYSTORE_B64" ]; then
             printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            if [ ! -s "$RUNNER_TEMP/release.jks" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 decoded to an empty keystore file." >&2
+              exit 1
+            fi
             echo "KEYSTORE_FILE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_RELEASE_SIGNING_CONFIGURED=1" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_RELEASE_SIGNING_CONFIGURED=0" >> "$GITHUB_ENV"
           fi
 
       - name: Test and assemble Release APK
@@ -191,7 +278,24 @@ jobs:
           APK="android/app/build/outputs/apk/release/app-release.apk"
           BUILD_TOOLS="$(find "${ANDROID_HOME}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          CERT_INFO="$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK")"
+          printf '%s\n' "$CERT_INFO"
+          if [ "${ANDROID_RELEASE_SIGNING_CONFIGURED:-0}" = "1" ]; then
+            if ! grep -Eq 'certificate DN:' <<< "$CERT_INFO"; then
+              echo "::error::apksigner did not report a signing certificate DN for $APK" >&2
+              exit 1
+            fi
+            if grep -Eiq 'certificate DN:.*[:,[:space:]]CN="?Android Debug"?[[:space:]]*(,|$)' <<< "$CERT_INFO"; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is configured, but $APK fell back to the Android Debug certificate!" >&2
+              exit 1
+            fi
+          else
+            if grep -Eiq 'certificate DN:.*[:,[:space:]]CN="?Android Debug"?[[:space:]]*(,|$)' <<< "$CERT_INFO"; then
+              echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; $APK is signed with the Android Debug fallback certificate."
+            else
+              echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; release APK was built without CI release keystore secret."
+            fi
+          fi
           mkdir -p release-staging
           cp "$APK" "release-staging/Cervine-Kitchen-Android-arm64-${RELEASE_TAG}.apk"
           ls -lh release-staging/

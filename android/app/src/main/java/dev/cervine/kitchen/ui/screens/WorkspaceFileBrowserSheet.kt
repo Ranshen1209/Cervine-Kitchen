@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,9 +114,10 @@ fun WorkspaceFileBrowserSheet(
     var loadError by remember { mutableStateOf<String?>(null) }
     var refreshNonce by remember { mutableIntStateOf(0) }
 
+    var readGeneration by remember { mutableLongStateOf(0L) }
     var editingRelPath by remember { mutableStateOf<String?>(null) }
     var editorText by remember { mutableStateOf("") }
-    var editorOriginal by remember { mutableStateOf("") }
+    var savedText by remember { mutableStateOf("") }
     var editorLoading by remember { mutableStateOf(false) }
     var editorSaving by remember { mutableStateOf(false) }
     var editorError by remember { mutableStateOf<String?>(null) }
@@ -127,9 +129,12 @@ fun WorkspaceFileBrowserSheet(
     }
 
     LaunchedEffect(show, initialRelPath, activeProject) {
+        readGeneration++
+        editingRelPath = null
+        editorSaving = false
+        pendingDelete = null
         if (show) {
             currentRelPath = initialRelPath.trim('/')
-            editingRelPath = null
             editorError = null
             refreshNonce++
         }
@@ -163,16 +168,21 @@ fun WorkspaceFileBrowserSheet(
             actions.emitToast("超过 512 KiB，不支持编辑")
             return
         }
-        editingRelPath = entry.relPath
+        val activePath = entry.relPath
+        val generation = ++readGeneration
+        editingRelPath = activePath
+        editorSaving = false
         editorLoading = true
         editorError = null
         editorText = ""
-        editorOriginal = ""
+        savedText = ""
         scope.launch {
-            actions.readTextFile(entry.relPath, MAX_INLINE_TEXT_BYTES)
+            val result = actions.readTextFile(activePath, MAX_INLINE_TEXT_BYTES)
+            if (editingRelPath != activePath || generation != readGeneration) return@launch
+            result
                 .onSuccess { content ->
                     editorText = content
-                    editorOriginal = content
+                    savedText = content
                     editorLoading = false
                 }
                 .onFailure { err ->
@@ -201,7 +211,7 @@ fun WorkspaceFileBrowserSheet(
         ) {
             val activeEditPath = editingRelPath
             if (activeEditPath != null) {
-                val dirty = editorText != editorOriginal
+                val dirty = editorText != savedText
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -212,6 +222,7 @@ fun WorkspaceFileBrowserSheet(
                         style = ButtonStyle.SECONDARY,
                         compact = true,
                         onClick = {
+                            readGeneration++
                             editingRelPath = null
                             editorError = null
                         },
@@ -236,11 +247,21 @@ fun WorkspaceFileBrowserSheet(
                             compact = true,
                             enabled = !editorLoading && !editorSaving && editorError == null && dirty,
                             onClick = {
+                                val snapshotText = editorText
+                                if (snapshotText.toByteArray().size > MAX_INLINE_TEXT_BYTES ||
+                                    snapshotText.any { it.isISOControl() && it !in "\t\r\n" }
+                                ) {
+                                    actions.emitToast("文本不能超过 512 KiB，也不能包含二进制控制字符")
+                                    return@KitchenButton
+                                }
+                                val generation = readGeneration
                                 editorSaving = true
                                 scope.launch {
-                                    actions.writeTextFile(activeEditPath, editorText)
+                                    val result = actions.writeTextFile(activeEditPath, snapshotText)
+                                    if (editingRelPath != activeEditPath || generation != readGeneration) return@launch
+                                    result
                                         .onSuccess {
-                                            editorOriginal = editorText
+                                            savedText = snapshotText
                                             editorSaving = false
                                             actions.emitToast("已保存 $activeEditPath")
                                             refreshNonce++

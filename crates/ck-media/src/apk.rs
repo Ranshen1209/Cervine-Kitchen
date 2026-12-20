@@ -46,7 +46,7 @@ const ATTR_VERSION_CODE: u32 = 0x0101_021b;
 const ATTR_VERSION_NAME: u32 = 0x0101_021c;
 const ATTR_TARGET_SDK_VERSION: u32 = 0x0101_0270;
 const ATTR_ROUND_ICON: u32 = 0x0101_052c;
-const ATTR_VERSION_CODE_MAJOR: u32 = 0x0101_0572;
+const ATTR_VERSION_CODE_MAJOR: u32 = 0x0101_0576;
 
 /// Parsed metadata for an Android APK discovered inside an unpacked ROM workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +131,7 @@ fn parse_string_pool(chunk: &[u8]) -> CkResult<Vec<String>> {
     let offsets_end = header_size
         .checked_add(offsets_bytes)
         .ok_or_else(|| CkError::invalid_format("axml", "string pool offsets overflow"))?;
-    if offsets_end > chunk.len() {
+    if offsets_end > chunk.len() || (string_count > 0 && strings_start < offsets_end) {
         return Err(CkError::invalid_format(
             "axml",
             "truncated ResStringPool offset table",
@@ -141,37 +141,31 @@ fn parse_string_pool(chunk: &[u8]) -> CkResult<Vec<String>> {
     let mut out = Vec::with_capacity(string_count.min(65536));
     for idx in 0..string_count {
         let rel_off = read_u32_le(chunk, header_size + idx * 4).unwrap_or(0) as usize;
-        let Some(mut pos) = strings_start.checked_add(rel_off) else {
-            out.push(String::new());
-            continue;
-        };
-        if pos >= chunk.len() {
-            out.push(String::new());
-            continue;
-        }
-
+        let invalid = || CkError::invalid_format("axml", "truncated string pool entry");
+        let mut pos = strings_start
+            .checked_add(rel_off)
+            .filter(|&p| p < chunk.len())
+            .ok_or_else(invalid)?;
         if is_utf8 {
-            // Skip UTF-16 char count, then read UTF-8 byte length.
-            if read_utf8_len(chunk, &mut pos).is_none() {
-                out.push(String::new());
-                continue;
-            }
-            let Some(byte_len) = read_utf8_len(chunk, &mut pos) else {
-                out.push(String::new());
-                continue;
-            };
-            let end = pos.saturating_add(byte_len).min(chunk.len());
+            read_utf8_len(chunk, &mut pos).ok_or_else(invalid)?;
+            let byte_len = read_utf8_len(chunk, &mut pos).ok_or_else(invalid)?;
+            let end = pos
+                .checked_add(byte_len)
+                .filter(|&end| chunk.get(end) == Some(&0))
+                .ok_or_else(invalid)?;
             out.push(String::from_utf8_lossy(&chunk[pos..end]).into_owned());
         } else {
-            let Some(char_len) = read_utf16_len(chunk, &mut pos) else {
-                out.push(String::new());
-                continue;
-            };
-            let Some(byte_len) = char_len.checked_mul(2) else {
-                out.push(String::new());
-                continue;
-            };
-            let end = pos.saturating_add(byte_len).min(chunk.len());
+            let byte_len = read_utf16_len(chunk, &mut pos)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(invalid)?;
+            let end = pos
+                .checked_add(byte_len)
+                .filter(|&end| {
+                    chunk
+                        .get(end..)
+                        .is_some_and(|tail| tail.starts_with(&[0, 0]))
+                })
+                .ok_or_else(invalid)?;
             let mut units = Vec::with_capacity((end - pos) / 2);
             let mut cur = pos;
             while cur + 2 <= end {
@@ -241,34 +235,43 @@ fn parse_axml_manifest(data: &[u8]) -> CkResult<ParsedManifest> {
         ));
     }
 
-    let limit = root_chunk_size.min(data.len());
+    if root_chunk_size < root_hdr_size || root_chunk_size > data.len() {
+        return Err(CkError::invalid_format(
+            "axml",
+            "invalid or truncated root chunk",
+        ));
+    }
+    let limit = root_chunk_size;
     let mut pos = root_hdr_size;
     let mut strings: Vec<String> = Vec::new();
     let mut res_map: Vec<u32> = Vec::new();
     let mut manifest = ParsedManifest::default();
-    let mut depth: usize = 0;
-
-    while pos + 8 <= limit {
+    let mut elements = Vec::new();
+    let mut saw_manifest = false;
+    while pos < limit {
+        if limit - pos < 8 {
+            return Err(CkError::invalid_format("axml", "truncated child header"));
+        }
         let ctype = read_u16_le(data, pos).unwrap_or(0);
         let chdr = read_u16_le(data, pos + 2).unwrap_or(0) as usize;
         let csize = read_u32_le(data, pos + 4).unwrap_or(0) as usize;
 
-        if csize < 8 || chdr < 8 || csize < chdr {
-            break;
+        if chdr < 8 || csize < chdr || csize > limit - pos {
+            return Err(CkError::invalid_format(
+                "axml",
+                format!("invalid child chunk at {pos}"),
+            ));
         }
-        let Some(chunk_end) = pos.checked_add(csize) else {
-            break;
-        };
-        if chunk_end > limit {
-            break;
-        }
-
+        let chunk_end = pos + csize;
         let chunk = &data[pos..chunk_end];
         match ctype {
             RES_STRING_POOL_TYPE => {
                 strings = parse_string_pool(chunk)?;
             }
             RES_XML_RESOURCE_MAP_TYPE => {
+                if (csize - chdr) & 3 != 0 {
+                    return Err(CkError::invalid_format("axml", "truncated resource map"));
+                }
                 res_map.clear();
                 let mut cur = chdr;
                 while cur + 4 <= chunk.len() {
@@ -279,113 +282,133 @@ fn parse_axml_manifest(data: &[u8]) -> CkResult<ParsedManifest> {
                 }
             }
             RES_XML_START_ELEMENT_TYPE => {
-                if chdr + 20 <= chunk.len() {
-                    let ext = &chunk[chdr..];
-                    let name_idx = read_i32_le(ext, 4).unwrap_or(-1);
-                    let attr_start = read_u16_le(ext, 8).unwrap_or(20) as usize;
-                    let attr_size = read_u16_le(ext, 10).unwrap_or(20) as usize;
-                    let attr_count = read_u16_le(ext, 12).unwrap_or(0) as usize;
+                if chdr < 16 || csize - chdr < 20 {
+                    return Err(CkError::invalid_format("axml", "truncated start element"));
+                }
+                let ext = &chunk[chdr..];
+                let name_idx = read_i32_le(ext, 4).unwrap_or(-1);
+                let attr_start = read_u16_le(ext, 8).unwrap_or(20) as usize;
+                let attr_size = read_u16_le(ext, 10).unwrap_or(20) as usize;
+                let attr_count = read_u16_le(ext, 12).unwrap_or(0) as usize;
 
-                    let tag_name = usize::try_from(name_idx)
+                let tag_name = usize::try_from(name_idx)
+                    .ok()
+                    .and_then(|i| strings.get(i))
+                    .map(|s| s.as_str())
+                    .ok_or_else(|| CkError::invalid_format("axml", "invalid element name"))?;
+                let depth = elements.len();
+                if depth == 0 {
+                    if saw_manifest || tag_name != "manifest" {
+                        return Err(CkError::invalid_format(
+                            "axml",
+                            "expected one manifest root",
+                        ));
+                    }
+                    saw_manifest = true;
+                }
+                elements.push(name_idx);
+                if attr_start < 20
+                    || attr_size < 20
+                    || attr_start > ext.len()
+                    || attr_count > (ext.len() - attr_start) / attr_size
+                {
+                    return Err(CkError::invalid_format("axml", "invalid attribute table"));
+                }
+                for a_idx in 0..attr_count {
+                    let a_off = attr_start + a_idx * attr_size;
+                    let attr = &ext[a_off..a_off + 20];
+                    if read_u16_le(attr, 12) != Some(8) {
+                        return Err(CkError::invalid_format(
+                            "axml",
+                            "invalid attribute value size",
+                        ));
+                    }
+                    let a_name_idx = read_i32_le(attr, 4).unwrap_or(-1);
+                    let a_raw_val = read_i32_le(attr, 8).unwrap_or(-1);
+                    let data_type = attr[15];
+                    let data_val = read_u32_le(attr, 16).unwrap_or(0);
+
+                    let a_name = usize::try_from(a_name_idx)
                         .ok()
                         .and_then(|i| strings.get(i))
                         .map(|s| s.as_str())
-                        .unwrap_or("");
+                        .ok_or_else(|| CkError::invalid_format("axml", "invalid attribute name"))?;
+                    let a_res_id = usize::try_from(a_name_idx)
+                        .ok()
+                        .and_then(|i| res_map.get(i))
+                        .copied()
+                        .unwrap_or(0);
 
-                    if attr_size >= 20 {
-                        for a_idx in 0..attr_count {
-                            let Some(a_off) =
-                                attr_start.checked_add(a_idx.saturating_mul(attr_size))
-                            else {
-                                break;
-                            };
-                            if a_off + 20 > ext.len() {
-                                break;
+                    let val = match data_type {
+                        TYPE_STRING => {
+                            let s = strings
+                                .get(data_val as usize)
+                                .or_else(|| {
+                                    usize::try_from(a_raw_val).ok().and_then(|i| strings.get(i))
+                                })
+                                .cloned()
+                                .unwrap_or_default();
+                            Some(AttrValue::Str(s))
+                        }
+                        TYPE_REFERENCE => Some(AttrValue::ResRef(data_val)),
+                        TYPE_INT_DEC | TYPE_INT_HEX => Some(AttrValue::Int(data_val)),
+                        _ => usize::try_from(a_raw_val)
+                            .ok()
+                            .and_then(|i| strings.get(i))
+                            .map(|s| AttrValue::Str(s.clone())),
+                    };
+
+                    let Some(val) = val else {
+                        continue;
+                    };
+
+                    if depth == 0 && tag_name == "manifest" {
+                        if a_name == "package" {
+                            if let Some(s) = val.as_string() {
+                                manifest.package_name = s;
                             }
-                            let attr = &ext[a_off..a_off + 20];
-                            let a_name_idx = read_i32_le(attr, 4).unwrap_or(-1);
-                            let a_raw_val = read_i32_le(attr, 8).unwrap_or(-1);
-                            let data_type = attr[15];
-                            let data_val = read_u32_le(attr, 16).unwrap_or(0);
-
-                            let a_name = usize::try_from(a_name_idx)
-                                .ok()
-                                .and_then(|i| strings.get(i))
-                                .map(|s| s.as_str())
-                                .unwrap_or("");
-                            let a_res_id = usize::try_from(a_name_idx)
-                                .ok()
-                                .and_then(|i| res_map.get(i))
-                                .copied()
-                                .unwrap_or(0);
-
-                            let val = match data_type {
-                                TYPE_STRING => {
-                                    let s = strings
-                                        .get(data_val as usize)
-                                        .or_else(|| {
-                                            usize::try_from(a_raw_val)
-                                                .ok()
-                                                .and_then(|i| strings.get(i))
-                                        })
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    Some(AttrValue::Str(s))
-                                }
-                                TYPE_REFERENCE => Some(AttrValue::ResRef(data_val)),
-                                TYPE_INT_DEC | TYPE_INT_HEX => Some(AttrValue::Int(data_val)),
-                                _ => usize::try_from(a_raw_val)
-                                    .ok()
-                                    .and_then(|i| strings.get(i))
-                                    .map(|s| AttrValue::Str(s.clone())),
-                            };
-
-                            let Some(val) = val else {
-                                continue;
-                            };
-
-                            if depth == 0 && tag_name == "manifest" {
-                                if a_name == "package" {
-                                    if let Some(s) = val.as_string() {
-                                        manifest.package_name = s;
-                                    }
-                                } else if a_res_id == ATTR_VERSION_NAME || a_name == "versionName" {
-                                    manifest.version_name = Some(val);
-                                } else if a_res_id == ATTR_VERSION_CODE || a_name == "versionCode" {
-                                    if let Some(v) = val.as_u32() {
-                                        manifest.version_code = v;
-                                    }
-                                } else if a_res_id == ATTR_VERSION_CODE_MAJOR
-                                    || a_name == "versionCodeMajor"
-                                {
-                                    if let Some(v) = val.as_u32() {
-                                        manifest.version_code_major = v;
-                                    }
-                                }
-                            } else if depth == 1 && tag_name == "uses-sdk" {
-                                if a_res_id == ATTR_MIN_SDK_VERSION || a_name == "minSdkVersion" {
-                                    manifest.min_sdk = val.as_u32();
-                                } else if a_res_id == ATTR_TARGET_SDK_VERSION
-                                    || a_name == "targetSdkVersion"
-                                {
-                                    manifest.target_sdk = val.as_u32();
-                                }
-                            } else if depth == 1 && tag_name == "application" {
-                                if a_res_id == ATTR_LABEL || a_name == "label" {
-                                    manifest.app_label = Some(val);
-                                } else if a_res_id == ATTR_ICON || a_name == "icon" {
-                                    manifest.app_icon = Some(val);
-                                } else if a_res_id == ATTR_ROUND_ICON || a_name == "roundIcon" {
-                                    manifest.app_round_icon = Some(val);
-                                }
+                        } else if a_res_id == ATTR_VERSION_NAME || a_name == "versionName" {
+                            manifest.version_name = Some(val);
+                        } else if a_res_id == ATTR_VERSION_CODE || a_name == "versionCode" {
+                            if let Some(v) = val.as_u32() {
+                                manifest.version_code = v;
                             }
+                        } else if a_res_id == ATTR_VERSION_CODE_MAJOR
+                            || a_name == "versionCodeMajor"
+                        {
+                            if let Some(v) = val.as_u32() {
+                                manifest.version_code_major = v;
+                            }
+                        }
+                    } else if depth == 1 && tag_name == "uses-sdk" {
+                        if a_res_id == ATTR_MIN_SDK_VERSION || a_name == "minSdkVersion" {
+                            manifest.min_sdk = val.as_u32();
+                        } else if a_res_id == ATTR_TARGET_SDK_VERSION
+                            || a_name == "targetSdkVersion"
+                        {
+                            manifest.target_sdk = val.as_u32();
+                        }
+                    } else if depth == 1 && tag_name == "application" {
+                        if a_res_id == ATTR_LABEL || a_name == "label" {
+                            manifest.app_label = Some(val);
+                        } else if a_res_id == ATTR_ICON || a_name == "icon" {
+                            manifest.app_icon = Some(val);
+                        } else if a_res_id == ATTR_ROUND_ICON || a_name == "roundIcon" {
+                            manifest.app_round_icon = Some(val);
                         }
                     }
                 }
-                depth = depth.saturating_add(1);
             }
             RES_XML_END_ELEMENT_TYPE => {
-                depth = depth.saturating_sub(1);
+                if chdr < 16 || csize - chdr < 8 || elements.pop() != read_i32_le(chunk, chdr + 4) {
+                    return Err(CkError::invalid_format("axml", "invalid end element"));
+                }
+            }
+            0x0100 | 0x0101 if chdr < 16 || csize - chdr < 8 => {
+                return Err(CkError::invalid_format("axml", "truncated namespace"))
+            }
+            0x0104 if chdr < 16 || csize - chdr < 12 => {
+                return Err(CkError::invalid_format("axml", "truncated character data"))
             }
             _ => {}
         }
@@ -393,6 +416,12 @@ fn parse_axml_manifest(data: &[u8]) -> CkResult<ParsedManifest> {
         pos = chunk_end;
     }
 
+    if !saw_manifest || !elements.is_empty() {
+        return Err(CkError::invalid_format(
+            "axml",
+            "missing or incomplete manifest root",
+        ));
+    }
     Ok(manifest)
 }
 
@@ -1626,6 +1655,49 @@ mod tests {
         assert_eq!(scanned[1].partition, "system");
         assert_eq!(scanned[1].category, "priv-app");
         assert_eq!(scanned[1].package_name, "com.android.systemui");
+    }
+
+    #[test]
+    fn major_code_uses_framework_id_and_ignores_compile_sdk() {
+        let mut xml = vec![3, 0, 8, 0, 0, 0, 0, 0];
+        xml.extend(build_utf8_string_pool(&[
+            "manifest",
+            "major",
+            "compileSdkVersion",
+        ]));
+        xml.extend(build_res_map_chunk(&[0, 0x0101_0576, 0x0101_0572]));
+        xml.extend(build_start_element(
+            0,
+            &[(1, -1, TYPE_INT_DEC, 7), (2, -1, TYPE_INT_DEC, 35)],
+        ));
+        xml.extend(build_end_element(0));
+        let size = xml.len() as u32;
+        xml[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(parse_axml_manifest(&xml).unwrap().version_code_major, 7);
+    }
+
+    #[test]
+    fn rejects_truncated_axml_and_missing_manifest() {
+        let xml = build_synthetic_axml("pkg", "1", 1, 1, 1);
+        assert!(parse_axml_manifest(&xml[..xml.len() - 1]).is_err());
+        for len in [8, 9, xml.len() - 1, xml.len() - 24] {
+            let mut cut = xml[..len].to_vec();
+            cut[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            assert!(parse_axml_manifest(&cut).is_err());
+        }
+        let pool_end = 8 + read_u32_le(&xml, 12).unwrap() as usize;
+        let start = pool_end + read_u32_le(&xml, pool_end + 4).unwrap() as usize;
+        for (pos, value) in [
+            (10, 1),
+            (start + 20, 8),
+            (start + 26, 0),
+            (start + 28, 255),
+            (xml.len() - 24 + 4, 0),
+        ] {
+            let mut bad = xml.clone();
+            bad[pos] = value;
+            assert!(parse_axml_manifest(&bad).is_err(), "pos={pos}");
+        }
     }
 
     #[test]

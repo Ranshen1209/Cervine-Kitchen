@@ -25,6 +25,8 @@ export function createApksView(ctx: ViewContext): View {
   let apks: ApkEntry[] = [];
   let backupCount = 0;
   let loadedKey: string | null = null;
+  let inFlightKey: string | null = null;
+  let loadSeq = 0;
   let loading = false;
   let loadError: string | null = null;
   let partition = 'all';
@@ -140,30 +142,44 @@ export function createApksView(ctx: ViewContext): View {
 
   /* Data */
   async function load(force = false): Promise<void> {
-    const project = store.get().activeProject;
-    const key = project ? `${project}#${store.get().workspaceRevision}` : null;
-    if (!project || store.get().backend !== 'online') {
+    const targetProject = store.get().activeProject;
+    const key = targetProject ? `${targetProject}#${store.get().workspaceRevision}` : null;
+    if (!targetProject || store.get().backend !== 'online') {
+      loadSeq += 1;
       apks = [];
+      backupCount = 0;
+      selected = new Set();
       loadedKey = null;
+      inFlightKey = null;
+      loading = false;
+      loadError = null;
       render();
       return;
     }
-    if (!force && key === loadedKey) return;
+    if (!force && (key === loadedKey || (loading && key === inFlightKey))) return;
+    const seq = ++loadSeq;
+    inFlightKey = key;
     loading = true;
     loadError = null;
     render();
     try {
-      const res = await app.api.apks(project);
+      const res = await app.api.apks(targetProject);
+      if (seq !== loadSeq || store.get().activeProject !== targetProject) return;
       apks = res.apks ?? [];
       backupCount = res.backupCount ?? 0;
       loadedKey = key;
       selected = pruneSelection(selected, apks.map((a) => a.relPath));
     } catch (err) {
+      if (seq !== loadSeq || store.get().activeProject !== targetProject) return;
       loadError = err instanceof Error ? err.message : String(err);
       apks = [];
+      backupCount = 0;
     } finally {
-      loading = false;
-      render();
+      if (seq === loadSeq) {
+        loading = false;
+        inFlightKey = null;
+        render();
+      }
     }
   }
 
@@ -330,6 +346,7 @@ export function createApksView(ctx: ViewContext): View {
     const project = app.requireProject();
     const targets = apks.filter((a) => selected.has(a.relPath));
     if (!project || targets.length === 0) return;
+    const seqAtStart = loadSeq;
     const backup = switchRow({ label: '移除前备份', description: '备份到项目目录，可随时通过“恢复备份”还原', checked: true });
     const ok = await confirmDialog({
       title: `移除 ${targets.length} 个应用`,
@@ -339,8 +356,10 @@ export function createApksView(ctx: ViewContext): View {
       confirmText: '移除',
     });
     if (!ok) return;
+    if (store.get().activeProject !== project || loadSeq !== seqAtStart) return;
     try {
       const res = await app.api.removeApks(project, { relPaths: targets.map((a) => a.relPath), backup: backup.get() });
+      if (store.get().activeProject !== project) return;
       backupCount = res.backupCount;
       selected.clear();
       app.toast(`已移除 ${res.removed} 个应用`, 'success');
@@ -354,6 +373,7 @@ export function createApksView(ctx: ViewContext): View {
   async function restoreAll(): Promise<void> {
     const project = app.requireProject();
     if (!project || backupCount === 0) return;
+    const seqAtStart = loadSeq;
     const ok = await confirmDialog({
       title: '恢复已备份的应用',
       message: `将把 ${backupCount} 个已备份应用恢复到原始分区位置。`,
@@ -361,8 +381,10 @@ export function createApksView(ctx: ViewContext): View {
       tone: 'primary',
     });
     if (!ok) return;
+    if (store.get().activeProject !== project || loadSeq !== seqAtStart) return;
     try {
       const res = await app.api.restoreApks(project, {});
+      if (store.get().activeProject !== project) return;
       backupCount = res.backupCount;
       app.toast(`已恢复 ${res.restored} 个应用`, 'success');
       app.log('info', `已恢复 ${res.restored} 个应用`);
@@ -418,8 +440,14 @@ export function createApksView(ctx: ViewContext): View {
     else render();
   };
   store.select((s) => s.activeProject, () => {
+    loadSeq += 1;
+    apks = [];
+    backupCount = 0;
     selected = new Set();
     loadedKey = null;
+    inFlightKey = null;
+    loading = false;
+    loadError = null;
     refreshIfVisible();
   });
   store.select((s) => s.workspaceRevision, refreshIfVisible);

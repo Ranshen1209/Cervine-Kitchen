@@ -295,9 +295,10 @@ fn byte_offset(block: u64) -> CkResult<u64> {
         .ok_or_else(|| invalid("block address overflow"))
 }
 
-fn reconstruct(
+fn reconstruct<R: Read>(
     list_path: &Path,
-    mut input: impl Read,
+    mut input: R,
+    finish: impl FnOnce(R) -> CkResult<()>,
     output: &Path,
     sink: &dyn ProgressSink,
 ) -> CkResult<u32> {
@@ -307,6 +308,7 @@ fn reconstruct(
     let mut end = 0;
     let mut new_bytes = 0u64;
     let mut written = Vec::new();
+    let mut written_blocks = 0u64;
     for cmd in &list.commands {
         let ranges = match cmd {
             New(r) | Zero(r) | Erase(r) => r,
@@ -317,12 +319,23 @@ fn reconstruct(
             }
         };
         end = end.max(ranges.iter().next_back().map_or(0, |r| r.1));
+        if matches!(cmd, New(_) | Zero(_)) {
+            written_blocks = written_blocks
+                .checked_add(ranges.total_blocks())
+                .ok_or_else(|| invalid("written block count overflow"))?;
+        }
         if matches!(cmd, New(_)) {
             new_bytes = new_bytes
                 .checked_add(byte_offset(ranges.total_blocks())?)
                 .ok_or_else(|| invalid("data size overflow"))?;
             written.extend(ranges.iter());
         }
+    }
+    if written_blocks != list.total_blocks {
+        return Err(invalid(format!(
+            "total_blocks mismatch: declared {}, new and zero commands write {written_blocks}",
+            list.total_blocks
+        )));
     }
     let size = byte_offset(end)?;
     let mut tmp = staging_file(output)?;
@@ -365,6 +378,7 @@ fn reconstruct(
     if input.read(&mut [0])? != 0 {
         return Err(invalid("trailing new.dat data"));
     }
+    finish(input)?;
     sink.check_canceled()?;
     publish(tmp, output)?;
     sink.progress(Some(100.0), "sdat2img");
@@ -381,6 +395,7 @@ pub fn sdat2img(
     reconstruct(
         transfer_list_path,
         DatReader::open(new_dat_path)?,
+        |_| Ok(()),
         out_img_path,
         sink,
     )
@@ -394,7 +409,20 @@ pub fn sdat_br_to_img(
 ) -> CkResult<u32> {
     sink.check_canceled()?;
     let decoder = brotli::Decompressor::new(DatReader::open(new_dat_br_path)?, BUFFER);
-    reconstruct(transfer_list_path, decoder, out_img_path, sink)
+    reconstruct(
+        transfer_list_path,
+        decoder,
+        |mut decoder| {
+            // brotli-decompressor 4.0.3 reports buffered trailing bytes only on
+            // the read AFTER its first EOF. Also check unread input (including parts).
+            if decoder.read(&mut [0])? != 0 || decoder.into_inner().read(&mut [0])? != 0 {
+                return Err(invalid("trailing Brotli data"));
+            }
+            Ok(())
+        },
+        out_img_path,
+        sink,
+    )
 }
 
 fn command_lines(
@@ -403,20 +431,20 @@ fn command_lines(
     set: &RangeSet,
     sink: &dyn ProgressSink,
 ) -> CkResult<()> {
-    // Limit zero commands by block count, as in blockimgdiff. For new and
-    // erase only the line length needs bounding, even for large contiguous runs.
+    // Bound recovery's write buffers by block count. Erase only needs a line limit.
+    let by_block = matches!(cmd, "new" | "zero");
     let mut batch = RangeSet::new();
     let mut capacity = 1024;
     for (mut a, b) in set {
         while a < b {
-            let take = if cmd == "zero" {
+            let take = if by_block {
                 (b - a).min(capacity)
             } else {
                 b - a
             };
             batch.append(a, a + take);
             a += take;
-            capacity -= if cmd == "zero" { take } else { 1 };
+            capacity -= if by_block { take } else { 1 };
             if capacity == 0 {
                 sink.check_canceled()?;
                 writeln!(out, "{cmd} {}", batch.to_str_spec())?;

@@ -1,12 +1,44 @@
 package dev.cervine.kitchen.data
 
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SafStorageBridgeTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    @Test
+    fun atomicReplacementKeepsOldFileOnFailureAndLateCancellation() {
+        val dest = temp.newFile("vbmeta_patched.img").apply { writeText("old") }
+        var canceled = false
+        val failure = runCatching {
+            SafStorageBridge.writeAtomically<Unit>(dest) { stage ->
+                assertEquals(dest.parentFile, stage.parentFile)
+                stage.writeText("bad")
+                error("invalid header")
+            }
+        }
+        assertTrue(failure.isFailure)
+        assertEquals("old", dest.readText())
+        val aborted = runCatching {
+            SafStorageBridge.writeAtomically(dest, { canceled }) { stage ->
+                stage.writeText("partial")
+                canceled = true
+            }
+        }
+        assertTrue(aborted.exceptionOrNull() is CancellationException)
+        assertEquals("old", dest.readText())
+        SafStorageBridge.writeAtomically(dest) { it.writeText("new") }
+        assertEquals("new", dest.readText())
+        assertEquals(listOf(dest), temp.root.listFiles()!!.toList())
+    }
+
 
     @Test
     fun safReadableSourceCloseIsIdempotentAndRunsOnUseExit() {

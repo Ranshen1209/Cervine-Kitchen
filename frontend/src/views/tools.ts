@@ -302,9 +302,10 @@ export function createToolsView(ctx: ViewContext): View {
           const ok = await confirmDialog({ title: '原地裁剪镜像', message: '未指定输出路径，将直接修改源文件尾部的零块。', details: [input], confirmText: '原地裁剪' });
           if (!ok) return;
         }
-        const align = Number(trimAlign.get());
+        const rawAlign = Number(trimAlign.get());
+        const alignBytes = Number.isFinite(rawAlign) && rawAlign >= 0 ? rawAlign : 4096;
         await app.submitJob('裁剪 Raw 镜像尾部零块', () =>
-          app.api.trimRaw({ inputPath: input, outputPath: output || undefined, alignBytes: align > 0 ? align : undefined }),
+          app.api.trimRaw({ inputPath: input, outputPath: output || undefined, alignBytes }),
         );
       }),
   });
@@ -461,16 +462,18 @@ export function createToolsView(ctx: ViewContext): View {
       columns: [{ label: '条目' }, { label: '原始大小', className: 'col-num' }, { label: '压缩后', className: 'col-num' }, { label: '压缩率', className: 'col-num' }],
     });
     t.tbody.replaceChildren(
-      ...entries.map((e) =>
-        h(
+      ...entries.map((e) => {
+        const compressed = typeof e.compressedBytes === 'number' && Number.isFinite(e.compressedBytes) ? e.compressedBytes : null;
+        const ratio = compressed !== null && e.sizeBytes > 0 ? `${Math.round((compressed / e.sizeBytes) * 100)}%` : '--';
+        return h(
           'tr',
           null,
           h('th', { attrs: { scope: 'row' }, class: 'cv-mono col-wrap', text: e.name }),
           h('td', { class: 'col-num tabular-nums', text: formatBytes(e.sizeBytes) }),
-          h('td', { class: 'col-num tabular-nums', text: formatBytes(e.compressedBytes) }),
-          h('td', { class: 'col-num tabular-nums', text: e.sizeBytes > 0 ? `${Math.round((e.compressedBytes / e.sizeBytes) * 100)}%` : '--' }),
-        ),
-      ),
+          h('td', { class: 'col-num tabular-nums', text: formatBytes(compressed) }),
+          h('td', { class: 'col-num tabular-nums', text: ratio }),
+        );
+      }),
     );
     const total = entries.reduce((s, e) => s + e.sizeBytes, 0);
     setChildren(mpkResult, h('div', { class: 'cv-chip-list' }, badge(`${entries.length} 个条目`, 'accent'), badge(`合计 ${formatBytes(total)}`)), t.wrapper);

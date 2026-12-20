@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use ck_common::{align_up, human_bytes, write_file_atomic, CkError, CkResult};
+use ck_common::{human_bytes, write_file_atomic, CkError, CkResult};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -90,7 +90,7 @@ pub fn calculate_bytes(value: &str, unit: &str) -> CkResult<ByteCalcResult> {
             )));
         }
         let prod = raw * (mult as f64);
-        if !prod.is_finite() || prod > (u64::MAX as f64) {
+        if !prod.is_finite() || prod >= 18_446_744_073_709_551_616.0 {
             return Err(CkError::InvalidArgument(
                 "byte calculation overflow".to_string(),
             ));
@@ -98,8 +98,12 @@ pub fn calculate_bytes(value: &str, unit: &str) -> CkResult<ByteCalcResult> {
         prod.round() as u64
     };
 
-    let aligned4k = align_up(bytes, 4096);
-    let aligned1m = align_up(bytes, 1024 * 1024);
+    let aligned4k = bytes
+        .checked_next_multiple_of(4096)
+        .ok_or_else(|| CkError::InvalidArgument("aligned4k overflow".into()))?;
+    let aligned1m = bytes
+        .checked_next_multiple_of(1024 * 1024)
+        .ok_or_else(|| CkError::InvalidArgument("aligned1m overflow".into()))?;
     let hex = format!("0x{bytes:X}");
     let human = human_bytes(bytes);
     let sectors512 = bytes.div_ceil(512);
@@ -402,7 +406,7 @@ pub fn edit_fstab_file(
 
 const AVB_MAGIC: &[u8; 4] = b"AVB0";
 const VBMETA_FLAGS_OFFSET: u64 = 120;
-const VBMETA_MIN_LEN: usize = 124;
+const AVB_VBMETA_IMAGE_HEADER_SIZE: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VbmetaInfo {
@@ -419,17 +423,19 @@ pub struct VbmetaInfo {
 
 /// Inspects an Android `vbmeta.img` header, verifying `AVB0` magic and reading header metadata & flags at offset 120.
 pub fn inspect_vbmeta(path: &Path) -> CkResult<VbmetaInfo> {
-    let mut file = File::open(path)?;
+    read_vbmeta(&mut File::open(path)?)
+}
+
+fn read_vbmeta(file: &mut File) -> CkResult<VbmetaInfo> {
     let file_len = file.seek(SeekFrom::End(0))?;
-    if (file_len as usize) < VBMETA_MIN_LEN {
+    if file_len < AVB_VBMETA_IMAGE_HEADER_SIZE as u64 {
         return Err(CkError::invalid_format(
             "vbmeta",
-            format!("file too small ({file_len} bytes < {VBMETA_MIN_LEN})"),
+            format!("file too small ({file_len} bytes < {AVB_VBMETA_IMAGE_HEADER_SIZE})"),
         ));
     }
 
-    let read_len = (file_len as usize).min(256);
-    let mut hdr = vec![0u8; read_len];
+    let mut hdr = [0u8; AVB_VBMETA_IMAGE_HEADER_SIZE];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut hdr)?;
 
@@ -440,6 +446,23 @@ pub fn inspect_vbmeta(path: &Path) -> CkResult<VbmetaInfo> {
         ));
     }
 
+    let auth_size = u64::from_be_bytes([
+        hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
+    ]);
+    let aux_size = u64::from_be_bytes([
+        hdr[20], hdr[21], hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27],
+    ]);
+    if file_len
+        .checked_sub(AVB_VBMETA_IMAGE_HEADER_SIZE as u64)
+        .and_then(|n| n.checked_sub(auth_size))
+        .and_then(|n| n.checked_sub(aux_size))
+        .is_none()
+    {
+        return Err(CkError::invalid_format(
+            "vbmeta",
+            "authentication or auxiliary block exceeds image bounds",
+        ));
+    }
     let libavb_version_major = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let libavb_version_minor = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let algorithm_type = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
@@ -447,13 +470,9 @@ pub fn inspect_vbmeta(path: &Path) -> CkResult<VbmetaInfo> {
         hdr[112], hdr[113], hdr[114], hdr[115], hdr[116], hdr[117], hdr[118], hdr[119],
     ]);
     let flags = u32::from_be_bytes([hdr[120], hdr[121], hdr[122], hdr[123]]);
-    let release_string = if hdr.len() >= 176 {
-        let slice = &hdr[128..176];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        String::from_utf8_lossy(&slice[..end]).trim().to_string()
-    } else {
-        String::new()
-    };
+    let slice = &hdr[128..176];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let release_string = String::from_utf8_lossy(&slice[..end]).trim().to_string();
 
     Ok(VbmetaInfo {
         magic: "AVB0".to_string(),
@@ -470,15 +489,13 @@ pub fn inspect_vbmeta(path: &Path) -> CkResult<VbmetaInfo> {
 
 /// Patches the 32-bit big-endian AVB flags field at offset 120 of a `vbmeta.img` file after verifying `AVB0` magic.
 pub fn patch_vbmeta_flags(path: &Path, flags: u32) -> CkResult<VbmetaInfo> {
-    // Verify valid AVB0 header first
-    let _ = inspect_vbmeta(path)?;
-
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    read_vbmeta(&mut file)?;
     file.seek(SeekFrom::Start(VBMETA_FLAGS_OFFSET))?;
     file.write_all(&flags.to_be_bytes())?;
     file.sync_all()?;
 
-    inspect_vbmeta(path)
+    read_vbmeta(&mut file)
 }
 
 // ============================================================================
@@ -640,6 +657,21 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn byte_calculation_and_each_alignment_report_overflow() {
+        for (value, reason) in [
+            ("18446744073709551616.0", "byte calculation"),
+            ("18446744073709551615", "aligned4k"),
+            ("0xfffffffffffff000", "aligned1m"),
+        ] {
+            assert!(
+                matches!(calculate_bytes(value,"B"),Err(CkError::InvalidArgument(msg)) if msg.contains(reason))
+            );
+        }
+        let valid = calculate_bytes("0xfffffffffff00000", "B").unwrap();
+        assert_eq!(valid.bytes, valid.aligned1m);
+    }
+
+    #[test]
     fn calculate_bytes_conversions_and_alignment() {
         let r = calculate_bytes("1", "MiB").unwrap();
         assert_eq!(r.bytes, 1_048_576);
@@ -723,6 +755,34 @@ system    /system   ext4    ro,barrier=1    wait,slotselect,avb=vbmeta_system,lo
             fs::read_to_string(&path).unwrap(),
             "system /system ext4 ro wait\n"
         );
+    }
+
+    #[test]
+    fn vbmeta_requires_complete_header_and_bounded_blocks_before_writes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bad.img");
+        for (len, auth, aux) in [
+            (124, 0u64, 0u64),
+            (255, 0, 0),
+            (256, 64, 0),
+            (320, 64, 64),
+            (320, 64, u64::MAX),
+        ] {
+            let mut img = vec![0; len];
+            img[..4].copy_from_slice(b"AVB0");
+            img[12..20].copy_from_slice(&auth.to_be_bytes());
+            img[20..28].copy_from_slice(&aux.to_be_bytes());
+            fs::write(&path, &img).unwrap();
+            assert!(matches!(
+                inspect_vbmeta(&path),
+                Err(CkError::InvalidFormat { .. })
+            ));
+            assert!(matches!(
+                patch_vbmeta_flags(&path, 3),
+                Err(CkError::InvalidFormat { .. })
+            ));
+            assert_eq!(fs::read(&path).unwrap(), img);
+        }
     }
 
     #[test]

@@ -110,6 +110,60 @@ fn sparse_crc_header_and_chunk_are_independent_and_atomic() -> CkResult<()> {
 }
 
 #[test]
+fn sparse_index_and_merge_verify_header_and_intermediate_crc() -> CkResult<()> {
+    let tmp = tempdir()?;
+    let sink = NoopSink::new();
+    let mut cfg = config(tmp.path(), SuperSlotMode::AOnly, true)?;
+    let path = tmp.path().join("input.sparse");
+    cfg.partitions = vec![("system".into(), path.clone())];
+    let raw = tmp.path().join("input.raw");
+    let bytes = mixed();
+    fs::write(&raw, &bytes)?;
+    let info = img2simg(&raw, &path, BS as u32, MIB, &sink)?;
+    let mut data = fs::read(&path)?;
+    let header_crc = crc32fast::hash(&bytes);
+    // Insert a running CRC after the first two chunks (hole and fill).
+    let pos = 28 + 12 + 16;
+    let mut chunk = vec![0xc4, 0xca, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0];
+    chunk.extend(crc32fast::hash(&bytes[..6 * BS]).to_le_bytes());
+    data.splice(pos..pos, chunk);
+    Le::write_u32(&mut data[20..], info.header.total_chunks + 1);
+    Le::write_u32(&mut data[24..], header_crc);
+    fs::write(&path, &data)?;
+    assert_eq!(inspect_sparse(&path)?.crc32_chunks, 1);
+    let original = pack_super(&cfg, &sink)?;
+    for index in [24, pos + 12, pos + 16 + 12] {
+        let mut bad = data.clone();
+        if index == pos + 12 {
+            bad[24..28].fill(0);
+        }
+        bad[index] ^= 1;
+        fs::write(&path, bad)?;
+        assert!(matches!(inspect_sparse(&path), Err(CkError::Integrity(_))));
+        assert!(matches!(
+            pack_super(&cfg, &sink),
+            Err(CkError::Integrity(_))
+        ));
+        assert!(matches!(inspect_super(&path), Err(CkError::Integrity(_))));
+        assert!(matches!(
+            merge_sparse_images(std::slice::from_ref(&path), &cfg.output_path, &sink),
+            Err(CkError::Integrity(_))
+        ));
+        assert_eq!(inspect_super(&cfg.output_path)?, original);
+    }
+    let mut header_only = data;
+    header_only.drain(pos..pos + 16);
+    Le::write_u32(&mut header_only[20..], info.header.total_chunks);
+    header_only[24] ^= 1;
+    fs::write(&path, header_only)?;
+    assert!(matches!(
+        pack_super(&cfg, &sink),
+        Err(CkError::Integrity(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn sparse_malformed_and_extended_headers() -> CkResult<()> {
     let tmp = tempdir()?;
     let src = tmp.path().join("sparse");
@@ -286,6 +340,48 @@ fn super_ab_raw() -> CkResult<()> {
 }
 
 #[test]
+fn physical_ab_reserves_the_larger_slot_and_caps_both_groups() -> CkResult<()> {
+    let tmp = tempdir()?;
+    let mut cfg = config(tmp.path(), SuperSlotMode::Ab, true)?;
+    let sink = NoopSink::new();
+    let mib = MIB as u64;
+    cfg.super_size_bytes = 0;
+    let info = pack_super(&cfg, &sink)?;
+    // Both A partitions need aligned starts, B is currently empty.
+    assert_eq!(info.block_devices[0].size, 5 * mib);
+    assert_eq!(info.groups[1].maximum_size, 2 * mib);
+    assert_eq!(info.groups[2].maximum_size, 2 * mib);
+    assert_eq!(info.groups[2].used_bytes, 0);
+    cfg.partitions.truncate(1);
+    let b = tmp.path().join("system_b.img");
+    fs::write(&b, vec![5; MIB + BS])?;
+    cfg.partitions.push(("system_b".into(), b));
+    let info = pack_super(&cfg, &sink)?;
+    assert_eq!(info.block_devices[0].size, 5 * mib);
+    assert!(info.groups[2].used_bytes > mib);
+    cfg.super_size_bytes = 5 * mib - BS as u64;
+    assert!(matches!(
+        pack_super(&cfg, &sink),
+        Err(CkError::InvalidArgument(_))
+    ));
+    assert_eq!(inspect_super(&cfg.output_path)?, info);
+    cfg.super_size_bytes = 6 * mib;
+    let info = pack_super(&cfg, &sink)?;
+    for group in &info.groups[1..] {
+        assert_eq!(group.maximum_size, 2 * mib);
+        assert!(group.used_bytes <= group.maximum_size);
+    }
+    for mode in [SuperSlotMode::VirtualAb, SuperSlotMode::AOnly] {
+        cfg.slot_mode = mode;
+        let info = pack_super(&cfg, &sink)?;
+        for group in &info.groups[1..] {
+            assert_eq!(group.maximum_size, 5 * mib);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn super_backup_and_checksum_errors() -> CkResult<()> {
     let tmp = tempdir()?;
     let cfg = config(tmp.path(), SuperSlotMode::AOnly, false)?;
@@ -387,7 +483,7 @@ fn super_sparse_large_capacity_padding_and_explicit_slots() -> CkResult<()> {
 fn op_list_all_commands() -> CkResult<()> {
     let text="remove_all_groups\nadd_group dyn 123\nresize_group dyn 1000\nadd system dyn\nresize system 100\nmove system default\nremove system\nremove_group dyn\n";
     let ops = parse_dynamic_partitions_op_list(&format!("\u{feff} # comment\r\n\n{text}# done"))?;
-    let generated = generate_dynamic_partitions_op_list(&ops);
+    let generated = generate_dynamic_partitions_op_list(&ops)?;
     assert_eq!(text, generated);
     assert_eq!(parse_dynamic_partitions_op_list(&generated)?, ops);
     for bad in [
@@ -400,6 +496,54 @@ fn op_list_all_commands() -> CkResult<()> {
         assert!(parse_dynamic_partitions_op_list(bad).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn op_list_generator_validates_every_name() {
+    use DynamicPartitionOp::*;
+    for bad in [
+        "",
+        "a\nremove_all_groups",
+        "bad#group",
+        "bad name",
+        "../etc",
+        &"x".repeat(37),
+    ] {
+        for op in [
+            AddGroup {
+                name: bad.into(),
+                size: 1,
+            },
+            ResizeGroup {
+                name: bad.into(),
+                size: 1,
+            },
+            RemoveGroup { name: bad.into() },
+            Add {
+                name: bad.into(),
+                group: "g".into(),
+            },
+            Add {
+                name: "p".into(),
+                group: bad.into(),
+            },
+            Move {
+                name: bad.into(),
+                group: "g".into(),
+            },
+            Move {
+                name: "p".into(),
+                group: bad.into(),
+            },
+            Resize {
+                name: bad.into(),
+                size: 1,
+            },
+            Remove { name: bad.into() },
+        ] {
+            assert!(generate_dynamic_partitions_op_list(&[RemoveAllGroups, op]).is_err());
+        }
+    }
 }
 
 fn disk(sector: usize, name: &str) -> Vec<u8> {

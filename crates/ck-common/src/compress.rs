@@ -174,13 +174,13 @@ pub fn decompress_bytes(algo: CompressionAlgo, input: &[u8]) -> CkResult<Vec<u8>
         }
         CompressionAlgo::Gzip => {
             let mut out = Vec::new();
-            let mut decoder = flate2::read::GzDecoder::new(input);
+            let mut decoder = flate2::read::MultiGzDecoder::new(input);
             decoder.read_to_end(&mut out)?;
             Ok(out)
         }
         CompressionAlgo::Bzip2 => {
             let mut out = Vec::new();
-            let mut decoder = bzip2::read::BzDecoder::new(input);
+            let mut decoder = bzip2::read::MultiBzDecoder::new(input);
             decoder.read_to_end(&mut out)?;
             Ok(out)
         }
@@ -270,16 +270,17 @@ pub fn compress_file(
     level: u32,
     sink: &dyn ProgressSink,
 ) -> CkResult<u64> {
-    crate::ensure_parent_dir(dst)?;
+    sink.check_canceled()?;
+    let mut temp = crate::io_util::temp_file_for(dst)?;
     let total = std::fs::metadata(src)?.len();
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, File::open(src)?);
-    let out_file = File::create(dst)?;
+    let out_file = temp.as_file_mut();
     let label = format!(
         "Compressing {}",
         src.file_name().unwrap_or_default().to_string_lossy()
     );
 
-    match algo {
+    let processed = match algo {
         CompressionAlgo::Brotli => {
             let mut writer = brotli::CompressorWriter::new(
                 BufWriter::with_capacity(IO_BUF_SIZE, out_file),
@@ -287,7 +288,9 @@ pub fn compress_file(
                 level.min(11),
                 if cfg!(target_os = "android") { 22 } else { 24 },
             );
-            copy_with_progress(&mut reader, &mut writer, Some(total), sink, &label)
+            let n = copy_with_progress(&mut reader, &mut writer, Some(total), sink, &label)?;
+            writer.into_inner().flush()?;
+            n
         }
         CompressionAlgo::Zstd => {
             let mut encoder = zstd::stream::write::Encoder::new(
@@ -296,8 +299,8 @@ pub fn compress_file(
             )?;
             encoder.multithread(zstd_threads())?;
             let n = copy_with_progress(&mut reader, &mut encoder, Some(total), sink, &label)?;
-            encoder.finish()?;
-            Ok(n)
+            encoder.finish()?.flush()?;
+            n
         }
         CompressionAlgo::Gzip => {
             let mut encoder = flate2::write::GzEncoder::new(
@@ -305,8 +308,8 @@ pub fn compress_file(
                 flate2::Compression::new(level.min(9)),
             );
             let n = copy_with_progress(&mut reader, &mut encoder, Some(total), sink, &label)?;
-            encoder.finish()?;
-            Ok(n)
+            encoder.finish()?.flush()?;
+            n
         }
         CompressionAlgo::Bzip2 => {
             let mut encoder = bzip2::write::BzEncoder::new(
@@ -314,8 +317,8 @@ pub fn compress_file(
                 bzip2::Compression::new(level.clamp(1, 9)),
             );
             let n = copy_with_progress(&mut reader, &mut encoder, Some(total), sink, &label)?;
-            encoder.finish()?;
-            Ok(n)
+            encoder.finish()?.flush()?;
+            n
         }
         CompressionAlgo::Xz => {
             let options = lzma_rust2::XzOptions::with_preset(level.min(9));
@@ -324,18 +327,21 @@ pub fn compress_file(
                 options,
             )?;
             let n = copy_with_progress(&mut reader, &mut encoder, Some(total), sink, &label)?;
-            encoder.finish()?;
-            Ok(n)
+            encoder.finish()?.flush()?;
+            n
         }
         CompressionAlgo::Lz4Frame => {
             let mut encoder =
                 lz4_flex::frame::FrameEncoder::new(BufWriter::with_capacity(IO_BUF_SIZE, out_file));
             let n = copy_with_progress(&mut reader, &mut encoder, Some(total), sink, &label)?;
-            encoder.finish().map_err(|e| CkError::InvalidFormat {
-                context: "lz4_frame",
-                detail: e.to_string(),
-            })?;
-            Ok(n)
+            encoder
+                .finish()
+                .map_err(|e| CkError::InvalidFormat {
+                    context: "lz4_frame",
+                    detail: e.to_string(),
+                })?
+                .flush()?;
+            n
         }
         CompressionAlgo::Lz4Legacy => {
             let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
@@ -367,9 +373,13 @@ pub fn compress_file(
                 }
             }
             writer.flush()?;
-            Ok(processed)
+            processed
         }
-    }
+    };
+    drop(reader);
+    sink.check_canceled()?;
+    crate::io_util::persist_temp_file(temp, dst)?;
+    Ok(processed)
 }
 
 pub fn decompress_file(
@@ -378,15 +388,16 @@ pub fn decompress_file(
     dst: &Path,
     sink: &dyn ProgressSink,
 ) -> CkResult<u64> {
-    crate::ensure_parent_dir(dst)?;
+    sink.check_canceled()?;
+    let mut temp = crate::io_util::temp_file_for(dst)?;
     let in_file = File::open(src)?;
-    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, File::create(dst)?);
+    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, temp.as_file_mut());
     let label = format!(
         "Decompressing {}",
         src.file_name().unwrap_or_default().to_string_lossy()
     );
 
-    match algo {
+    let processed = match algo {
         CompressionAlgo::Brotli => {
             let mut reader = brotli::Decompressor::new(
                 BufReader::with_capacity(IO_BUF_SIZE, in_file),
@@ -401,12 +412,12 @@ pub fn decompress_file(
         }
         CompressionAlgo::Gzip => {
             let mut reader =
-                flate2::read::GzDecoder::new(BufReader::with_capacity(IO_BUF_SIZE, in_file));
+                flate2::read::MultiGzDecoder::new(BufReader::with_capacity(IO_BUF_SIZE, in_file));
             copy_with_progress(&mut reader, &mut writer, None, sink, &label)
         }
         CompressionAlgo::Bzip2 => {
             let mut reader =
-                bzip2::read::BzDecoder::new(BufReader::with_capacity(IO_BUF_SIZE, in_file));
+                bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(IO_BUF_SIZE, in_file));
             copy_with_progress(&mut reader, &mut writer, None, sink, &label)
         }
         CompressionAlgo::Xz => {
@@ -427,7 +438,12 @@ pub fn decompress_file(
             writer.flush()?;
             Ok(out.len() as u64)
         }
-    }
+    }?;
+    writer.flush()?;
+    drop(writer);
+    sink.check_canceled()?;
+    crate::io_util::persist_temp_file(temp, dst)?;
+    Ok(processed)
 }
 
 #[cfg(test)]
@@ -435,7 +451,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concatenated_streams_and_in_place_transforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let sink = crate::NoopSink::new();
+        for algo in [CompressionAlgo::Gzip, CompressionAlgo::Bzip2] {
+            std::fs::write(&path, b"first").unwrap();
+            assert_eq!(compress_file(algo, &path, &path, 3, &sink).unwrap(), 5);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes.extend(compress_bytes(algo, b"second", 3).unwrap());
+            assert_eq!(decompress_bytes(algo, &bytes).unwrap(), b"firstsecond");
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(decompress_file(algo, &path, &path, &sink).unwrap(), 11);
+            assert_eq!(std::fs::read(&path).unwrap(), b"firstsecond");
+            bytes.pop();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(decompress_file(algo, &path, &path, &sink).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        sink.cancel_token().cancel();
+        assert!(matches!(
+            compress_file(CompressionAlgo::Gzip, &path, &path, 3, &sink),
+            Err(CkError::Canceled)
+        ));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn canceled_streams_leave_source_and_destination_untouched() {
+        struct CancelOnCopy {
+            token: crate::CancelToken,
+            checks: std::sync::atomic::AtomicUsize,
+        }
+        impl ProgressSink for CancelOnCopy {
+            fn log(&self, _: crate::LogLevel, _: &str) {}
+            fn progress(&self, _: Option<f32>, _: &str) {}
+            fn cancel_token(&self) -> &crate::CancelToken {
+                &self.token
+            }
+            fn check_canceled(&self) -> CkResult<()> {
+                if self
+                    .checks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 2
+                {
+                    self.token.cancel();
+                }
+                self.token.check()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let data = vec![7; IO_BUF_SIZE + 1];
+        let algo = CompressionAlgo::Gzip;
+        for decode in [false, true] {
+            let input = if decode {
+                compress_bytes(algo, &data, 1).unwrap()
+            } else {
+                data.clone()
+            };
+            std::fs::write(&src, &input).unwrap();
+            std::fs::write(&dst, b"original").unwrap();
+            let sink = CancelOnCopy {
+                token: crate::CancelToken::new(),
+                checks: 0.into(),
+            };
+            let result = if decode {
+                decompress_file(algo, &src, &dst, &sink)
+            } else {
+                compress_file(algo, &src, &dst, 1, &sink)
+            };
+            assert!(matches!(result, Err(CkError::Canceled)));
+            assert_eq!(std::fs::read(&src).unwrap(), input);
+            assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
     fn roundtrips_all_compression_codecs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data");
+        let sink = crate::NoopSink::new();
         let payload = b"Cervine Kitchen pure Rust compression verification payload ".repeat(128);
         for algo in [
             CompressionAlgo::Brotli,
@@ -449,6 +547,14 @@ mod tests {
             let compressed = compress_bytes(algo, &payload, 3).expect("compress");
             let restored = decompress_bytes(algo, &compressed).expect("decompress");
             assert_eq!(restored, payload, "mismatch for {algo:?}");
+            std::fs::write(&file, &payload).unwrap();
+            compress_file(algo, &file, &file, 3, &sink).unwrap();
+            decompress_file(algo, &file, &file, &sink).unwrap();
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                payload,
+                "file mismatch for {algo:?}"
+            );
         }
     }
 

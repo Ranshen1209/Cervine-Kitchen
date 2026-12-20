@@ -212,13 +212,13 @@ data class ToolStatusDto(
 @Immutable
 @Serializable
 data class ByteCalcResultDto(
-    val bytes: Long = 0L,
-    val aligned4k: Long = 0L,
-    val aligned1m: Long = 0L,
+    val bytes: ULong = 0uL,
+    val aligned4k: ULong = 0uL,
+    val aligned1m: ULong = 0uL,
     val hex: String = "0x0",
     val human: String = "0 B",
-    val sectors512: Long = 0L,
-    val blocks4k: Long = 0L,
+    val sectors512: ULong = 0uL,
+    val blocks4k: ULong = 0uL,
     @SerialName("formatted_table")
     val formattedTable: String = "",
 )
@@ -245,6 +245,7 @@ data class MpkEntryDto(
     val compress: Int = 0,
     val offset: Long = 0L,
     val size: Long = 0L,
+    val compressedBytes: Long? = null,
 )
 
 @Immutable
@@ -265,14 +266,14 @@ data class FstabEditResultDto(
 data class VbmetaInfoDto(
     val magic: String = "",
     @SerialName("libavb_version_major")
-    val libavbVersionMajor: Int = 0,
+    val libavbVersionMajor: UInt = 0u,
     @SerialName("libavb_version_minor")
-    val libavbVersionMinor: Int = 0,
+    val libavbVersionMinor: UInt = 0u,
     @SerialName("algorithm_type")
-    val algorithmType: Int = 0,
+    val algorithmType: UInt = 0u,
     @SerialName("rollback_index")
-    val rollbackIndex: Long = 0L,
-    val flags: Int = 0,
+    val rollbackIndex: ULong = 0uL,
+    val flags: UInt = 0u,
     @SerialName("release_string")
     val releaseString: String = "",
     @SerialName("hashtree_disabled")
@@ -385,6 +386,7 @@ data class ActiveTaskState(
     val message: String = "",
     val progressPct: Int? = null,
     val running: Boolean = false,
+    val finishing: Boolean = false,
     val canceling: Boolean = false,
     val lastError: String? = null,
 )
@@ -401,8 +403,9 @@ data class KitchenLogEntry(
 data class KitchenUiState(
     val initialized: Boolean = false,
     val initError: String? = null,
-    val engineVersion: String = "0.2.0",
+    val engineVersion: String = "0.3.0",
     val cpuCores: Int = 4,
+    val maxThreads: Int = 0,
     val effectiveThreads: Int = 2,
     val appearance: KitchenAppearanceConfig = KitchenAppearanceConfig(),
     val settings: KitchenEngineSettings = KitchenEngineSettings(),
@@ -415,6 +418,7 @@ data class KitchenUiState(
     val outputFiles: List<OutputFileEntryDto> = emptyList(),
     val apks: List<ApkItemDto> = emptyList(),
     val apkBackupCount: Int = 0,
+    val apkScanGeneration: Long = 0L,
     val apkScanning: Boolean = false,
     val activeTask: ActiveTaskState = ActiveTaskState(),
     val logs: List<KitchenLogEntry> = emptyList(),

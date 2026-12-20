@@ -9,7 +9,7 @@ pub mod project;
 pub mod settings;
 
 pub use jobs::{JobManager, JobProgressSink};
-pub use mcp::handle_mcp_request;
+pub use mcp::{handle_mcp_request, handle_mcp_request_optional};
 pub use models::{
     ApkItem, ConvertRequest, DetailRow, DetailSection, DeviceBuildInfo, FileInspectResult,
     ImportRequest, JobInfo, JobStatus, KitchenEvent, PackRequest, PackSuperRequest, PackZipRequest,
@@ -18,8 +18,9 @@ pub use models::{
 };
 pub use pipeline::PartitionPatchOutcome;
 pub use project::{
-    backup_count, create_project, delete_partition, delete_project, derive_partition_name,
-    inspect_file_full, inspect_partition_details, list_projects, load_parts_info,
+    backup_count, create_project, delete_partition, delete_partition_entry, delete_project,
+    derive_partition_name, inspect_file_full, inspect_file_full_with_name,
+    inspect_partition_details, inspect_partition_entry_details, list_projects, load_parts_info,
     parse_device_build_info, project_config_dir, project_output_dir, project_summary,
     project_work_dir, remove_apks, rename_project, restore_apks, save_parts_info, scan_apks,
     scan_partitions, validate_partition_name, validate_project_name, PartRecord, PartsInfoMap,
@@ -197,6 +198,35 @@ impl KitchenEngine {
     ) -> CkResult<PartitionDetails> {
         let settings = self.settings();
         project::inspect_partition_details(&settings, project, part_name)
+    }
+
+    pub fn inspect_partition_entry_details(
+        &self,
+        project: &str,
+        file_name: &str,
+        in_output: Option<bool>,
+    ) -> CkResult<PartitionDetails> {
+        project::inspect_partition_entry_details(&self.settings(), project, file_name, in_output)
+    }
+
+    pub fn inspect_file_full_with_name(
+        &self,
+        path: &Path,
+        file_name_hint: Option<&str>,
+        compute_sha256: bool,
+    ) -> CkResult<FileInspectResult> {
+        project::inspect_file_full_with_name(path, file_name_hint, compute_sha256)
+    }
+
+    pub fn delete_partition_entry(
+        &self,
+        project: &str,
+        file_name: &str,
+        in_output: Option<bool>,
+    ) -> CkResult<()> {
+        project::delete_partition_entry(&self.settings(), project, file_name, in_output)?;
+        self.jobs.emit_workspace_changed(Some(project.to_string()));
+        Ok(())
     }
 
     pub fn inspect_file(&self, path: &Path, compute_sha256: bool) -> CkResult<FileInspectResult> {
@@ -426,7 +456,16 @@ impl KitchenEngine {
     // MCP JSON-RPC 2.0 Handler
     // ========================================================================
 
+    pub fn handle_request_optional(&self, raw: &serde_json::Value) -> Option<serde_json::Value> {
+        mcp::handle_mcp_request_optional(self, raw)
+    }
+
+    pub fn handle_request(&self, raw: &serde_json::Value) -> serde_json::Value {
+        self.handle_request_optional(raw)
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     pub fn handle_mcp(&self, body: &serde_json::Value) -> serde_json::Value {
-        mcp::handle_mcp_request(self, body)
+        self.handle_request(body)
     }
 }

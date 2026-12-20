@@ -17,6 +17,7 @@ import type {
   PackSuperRequest,
   PackZipRequest,
   PartitionDetails,
+  PartitionEntryQuery,
   PartitionsResponse,
   PatchMetadataRequest,
   PickRequest,
@@ -53,6 +54,15 @@ export class ApiError extends Error {
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 const enc = encodeURIComponent;
+
+function partitionQuery(opts?: PartitionEntryQuery): string {
+  if (!opts) return '';
+  const params = new URLSearchParams();
+  if (opts.exact !== undefined) params.set('exact', String(opts.exact));
+  if (opts.inOutput !== undefined) params.set('inOutput', String(opts.inOutput));
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
 
 function extractErrorMessage(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null;
@@ -153,11 +163,11 @@ export class Api {
   partitions(name: string): Promise<PartitionsResponse> {
     return this.request('GET', `/api/projects/${enc(name)}/partitions`);
   }
-  partitionDetails(name: string, part: string): Promise<PartitionDetails> {
-    return this.request('GET', `/api/projects/${enc(name)}/partitions/${enc(part)}/details`);
+  partitionDetails(name: string, fileName: string, opts?: PartitionEntryQuery): Promise<PartitionDetails> {
+    return this.request('GET', `/api/projects/${enc(name)}/partitions/${enc(fileName)}/details${partitionQuery(opts)}`);
   }
-  deletePartition(name: string, part: string): Promise<OkResponse> {
-    return this.request('DELETE', `/api/projects/${enc(name)}/partitions/${enc(part)}`);
+  deletePartition(name: string, fileName: string, opts?: PartitionEntryQuery): Promise<OkResponse> {
+    return this.request('DELETE', `/api/projects/${enc(name)}/partitions/${enc(fileName)}${partitionQuery(opts)}`);
   }
 
   /* 4. ROM / partition operations */

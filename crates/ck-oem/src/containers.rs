@@ -8,7 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use byteorder::{LittleEndian, ReadBytesExt};
 use bzip2::read::MultiBzDecoder;
-use ck_common::{align_up, ensure_parent_dir, sanitize_rel_path, CkError, CkResult, ProgressSink};
+use ck_common::io_util::{persist_temp_file, temp_file_for};
+use ck_common::{
+    align_up, ensure_parent_dir, same_file_identity, sanitize_rel_path, CkError, CkResult,
+    ProgressSink,
+};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -61,7 +65,7 @@ fn copy_exact_stream<R: Read, W: Write>(
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     while remaining > 0 {
         sink.check_canceled()?;
-        let to_read = (remaining as usize).min(buf.len());
+        let to_read = remaining.min(buf.len() as u64) as usize;
         let n = reader.read(&mut buf[..to_read])?;
         if n == 0 {
             return Err(CkError::invalid_format(
@@ -298,6 +302,12 @@ const PAC_MAGIC_OFFSET: usize = 2116;
 const PAC_MAGIC: u32 = 0xFFFA_FFFA;
 const PAC_FILE_STRUCT_SIZE: u32 = 2580;
 
+fn pac_payload_range(entry: &[u8]) -> (u64, u64) {
+    let size = (u64::from(read_u32_le(entry, 1532)) << 32) | u64::from(read_u32_le(entry, 1540));
+    let offset = (u64::from(read_u32_le(entry, 1536)) << 32) | u64::from(read_u32_le(entry, 1552));
+    (offset, size)
+}
+
 /// Extracts a Unisoc / Spreadtrum `.pac` firmware package to `out_dir`.
 pub fn extract_pac(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkResult<Vec<PathBuf>> {
     sink.check_canceled()?;
@@ -367,13 +377,11 @@ pub fn extract_pac(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkRes
         }
         entry_offset = entry_offset
             .checked_add(struct_size as u64)
-            .ok_or_else(|| CkError::invalid_format("pac", "entry offset overflow"))?;
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| CkError::invalid_format("pac", "entry exceeds directory bounds"))?;
 
         let name = utf16le_from_bytes(&entry[516..1028]);
-        let size = u32::from_le_bytes([entry[1540], entry[1541], entry[1542], entry[1543]]) as u64;
-        let pac_offset =
-            u32::from_le_bytes([entry[1552], entry[1553], entry[1554], entry[1555]]) as u64;
-
+        let (pac_offset, size) = pac_payload_range(&entry);
         if name.is_empty() || pac_offset == 0 || size == 0 {
             continue;
         }
@@ -411,11 +419,7 @@ pub fn extract_pac(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkRes
 // 3. LG KDZ & DZ
 // ============================================================================
 
-const KDZ_MAGICS: [[u8; 8]; 3] = [
-    *b"(\x05\x00\x0041%\x80",
-    *b"\x18\x05\x00\x002yDP",
-    *b"(\x05\x00\x00$8\"%",
-];
+use ck_common::detect::KDZ_MAGICS;
 const KDZ_ENTRY_SIZE: u64 = 272;
 
 /// Extracts embedded files (typically `.dz` / `.dll` / `.dylib`) from an LG `.kdz` container.
@@ -1003,26 +1007,12 @@ fn read_romfs_cstr_padded(file: &mut File, start: u64, file_len: u64) -> CkResul
     let mut cur = start;
 
     loop {
-        if cur + 16 > file_len {
-            let rem = (file_len - cur) as usize;
-            if rem == 0 {
-                return Err(CkError::invalid_format(
-                    "romfs",
-                    format!("unterminated string at offset {start}"),
-                ));
-            }
-            file.read_exact(&mut chunk[..rem])?;
-            if let Some(nul) = chunk[..rem].iter().position(|&b| b == 0) {
-                raw.extend_from_slice(&chunk[..nul]);
-                let end = align_up(start + raw.len() as u64 + 1, 16);
-                return Ok((String::from_utf8_lossy(&raw).into_owned(), end));
-            }
+        if file_len.checked_sub(cur).is_none_or(|n| n < 16) {
             return Err(CkError::invalid_format(
                 "romfs",
-                format!("unterminated string at offset {start}"),
+                format!("truncated padded string at offset {start}"),
             ));
         }
-
         file.read_exact(&mut chunk)?;
         if let Some(nul) = chunk.iter().position(|&b| b == 0) {
             raw.extend_from_slice(&chunk[..nul]);
@@ -1060,11 +1050,13 @@ pub fn extract_romfs(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkR
     }
 
     let full_size = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
-    let bound = if full_size > 0 && full_size <= file_len {
-        full_size
-    } else {
-        file_len
-    };
+    if full_size.checked_sub(16).is_none() || file_len.checked_sub(full_size).is_none() {
+        return Err(CkError::invalid_format(
+            "romfs",
+            format!("invalid declared size {full_size} for {file_len} bytes"),
+        ));
+    }
+    let bound = full_size;
 
     let (_vol_name, first_entry) = read_romfs_cstr_padded(&mut file, 16, bound)?;
     fs::create_dir_all(out_dir)?;
@@ -1074,7 +1066,10 @@ pub fn extract_romfs(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkR
 
     // Determine initial directory entry offset (handle both `.` root entry and direct entries)
     let mut queue: Vec<(u64, String)> = Vec::new();
-    if first_entry + 16 <= bound {
+    if bound.checked_sub(first_entry).is_none_or(|n| n < 16) {
+        return Err(CkError::invalid_format("romfs", "truncated root inode"));
+    }
+    {
         let mut first_hdr = [0u8; 16];
         read_exact_at(&mut file, first_entry, &mut first_hdr)?;
         let next_mode = read_u32_be(&first_hdr, 0);
@@ -1094,7 +1089,7 @@ pub fn extract_romfs(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkR
             if !visited.insert(entry_off) {
                 break;
             }
-            if entry_off + 16 > bound {
+            if bound.checked_sub(entry_off).is_none_or(|n| n < 16) {
                 return Err(CkError::invalid_format(
                     "romfs",
                     format!("entry header at offset {entry_off} exceeds image size {bound}"),
@@ -1130,15 +1125,13 @@ pub fn extract_romfs(src: &Path, out_dir: &Path, sink: &dyn ProgressSink) -> CkR
                     }
                     2 => {
                         // Regular file
-                        let data_end = data_off.checked_add(size).ok_or_else(|| {
-                            CkError::invalid_format("romfs", "file data overflow")
-                        })?;
-                        if data_end > bound {
+                        if bound
+                            .checked_sub(data_off)
+                            .is_none_or(|available| size > available)
+                        {
                             return Err(CkError::invalid_format(
                                 "romfs",
-                                format!(
-                                    "file '{rel}' data exceeds image size ({data_end} > {bound})"
-                                ),
+                                format!("file '{rel}' data exceeds image size {bound}"),
                             ));
                         }
                         let dest = sanitize_rel_path(out_dir, &rel)?;
@@ -1380,6 +1373,8 @@ pub struct MpkEntryInfo {
     pub compress: u32,
     pub offset: u64,
     pub size: u64,
+    #[serde(default)]
+    pub compressed_size: Option<u64>,
 }
 
 fn is_zip_magic(magic: &[u8; 4]) -> bool {
@@ -1440,6 +1435,7 @@ pub fn inspect_mpk(path: &Path) -> CkResult<Vec<MpkEntryInfo>> {
                 },
                 offset: entry.data_start(),
                 size: entry.size(),
+                compressed_size: Some(entry.compressed_size()),
             });
         }
         return Ok(entries);
@@ -1505,6 +1501,7 @@ pub fn inspect_mpk(path: &Path) -> CkResult<Vec<MpkEntryInfo>> {
 
         entries.push(MpkEntryInfo {
             path: entry_path,
+            compressed_size: Some(size),
             compress,
             offset,
             size,
@@ -1793,6 +1790,15 @@ impl<R: Read> Read for ProgressReader<'_, R> {
     }
 }
 
+fn create_tar_hardlink(source: &Path, dest: &Path) -> CkResult<()> {
+    ensure_parent_dir(dest)?;
+    if fs::symlink_metadata(dest).is_ok() {
+        fs::remove_file(dest)?;
+    }
+    fs::hard_link(source, dest)?;
+    Ok(())
+}
+
 fn extract_tar_reader<R: Read>(
     reader: R,
     out_dir: &Path,
@@ -1802,6 +1808,8 @@ fn extract_tar_reader<R: Read>(
     fs::create_dir_all(out_dir)?;
     let mut archive = tar::Archive::new(reader);
     let mut extracted_count = 0usize;
+    let mut regular_files = HashSet::new();
+    let mut pending: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
 
     for entry_res in archive.entries()? {
         sink.check_canceled()?;
@@ -1833,13 +1841,15 @@ fn extract_tar_reader<R: Read>(
             validate_tar_link_target(&rel_path, &link_target)?;
             if entry_type.is_hard_link() {
                 let resolved_src = validate_tar_rel_path(out_dir, &link_target)?;
-                if resolved_src.exists() {
-                    ensure_parent_dir(&dest)?;
-                    if dest.exists() {
-                        let _ = fs::remove_file(&dest);
-                    }
-                    fs::hard_link(&resolved_src, &dest)?;
+                if dest == resolved_src {
+                    return Err(CkError::InvalidPath(dest));
+                }
+                if regular_files.contains(&resolved_src) {
+                    create_tar_hardlink(&resolved_src, &dest)?;
+                    regular_files.insert(dest);
                     extracted_count += 1;
+                } else {
+                    pending.entry(resolved_src).or_default().push(dest);
                 }
             } else {
                 #[cfg(unix)]
@@ -1882,10 +1892,34 @@ fn extract_tar_reader<R: Read>(
                 let _ = fs::remove_file(&dest);
                 return Err(err);
             }
+            regular_files.insert(dest);
             extracted_count += 1;
         }
     }
 
+    // Resolve chains in dependency order. A pre-existing file outside the archive
+    // must never be taken as the source of an unresolved forward link.
+    let mut ready: Vec<_> = pending
+        .keys()
+        .filter(|p| regular_files.contains(*p))
+        .cloned()
+        .collect();
+    while let Some(source) = ready.pop() {
+        if let Some(destinations) = pending.remove(&source) {
+            for dest in destinations {
+                sink.check_canceled()?;
+                create_tar_hardlink(&source, &dest)?;
+                extracted_count += 1;
+                ready.push(dest);
+            }
+        }
+    }
+    if let Some(target) = pending.keys().next() {
+        return Err(CkError::NotFound(format!(
+            "unresolved TAR hardlink target: {}",
+            target.display()
+        )));
+    }
     Ok(extracted_count)
 }
 
@@ -1963,23 +1997,13 @@ pub fn trim_raw_image(
     sink.check_canceled()?;
     let mut reader = File::open(src)?;
     let old_size = reader.seek(SeekFrom::End(0))?;
-    if old_size == 0 {
-        if let Some(dst_path) = dst {
-            if dst_path != src {
-                ensure_parent_dir(dst_path)?;
-                File::create(dst_path)?;
-            }
-        }
-        return Ok((0, 0));
-    }
-
     let mut pos = old_size;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut last_nonzero_end = 0u64;
 
     while pos > 0 {
         sink.check_canceled()?;
-        let chunk_len = (pos as usize).min(buf.len());
+        let chunk_len = pos.min(buf.len() as u64) as usize;
         let chunk_start = pos - chunk_len as u64;
         reader.seek(SeekFrom::Start(chunk_start))?;
         reader.read_exact(&mut buf[..chunk_len])?;
@@ -2001,26 +2025,22 @@ pub fn trim_raw_image(
         last_nonzero_end
     };
 
-    drop(reader);
-
-    match dst {
-        None => {
-            let f = OpenOptions::new().write(true).open(src)?;
-            f.set_len(new_size)?;
-            f.sync_all()?;
+    sink.check_canceled()?;
+    let target = dst.unwrap_or(src);
+    if dst.is_none() || same_file_identity(src, target) {
+        if old_size != new_size {
+            let file = OpenOptions::new().write(true).open(target)?;
+            sink.check_canceled()?;
+            file.set_len(new_size)?;
+            file.sync_all()?;
         }
-        Some(dst_path) if dst_path == src => {
-            let f = OpenOptions::new().write(true).open(src)?;
-            f.set_len(new_size)?;
-            f.sync_all()?;
-        }
-        Some(dst_path) => {
-            ensure_parent_dir(dst_path)?;
-            let mut src_f = BufReader::with_capacity(COPY_BUF_SIZE, File::open(src)?);
-            let mut dst_f = BufWriter::with_capacity(COPY_BUF_SIZE, File::create(dst_path)?);
-            copy_exact_stream(&mut src_f, &mut dst_f, new_size, sink)?;
-            dst_f.flush()?;
-        }
+    } else {
+        let mut temp = temp_file_for(target)?;
+        reader.rewind()?;
+        copy_exact_stream(&mut reader, temp.as_file_mut(), new_size, sink)?;
+        temp.as_file().sync_all()?;
+        sink.check_canceled()?;
+        persist_temp_file(temp, target)?;
     }
 
     sink.progress(Some(100.0), "Trim complete");
@@ -2142,6 +2162,9 @@ fn write_sparse_into_raw(
             .checked_mul(blk_sz)
             .ok_or_else(|| CkError::invalid_format("sparse", "chunk byte size overflow"))?;
 
+        let next_out = cur_out
+            .checked_add(out_bytes)
+            .ok_or_else(|| CkError::invalid_format("sparse", "chunk output offset overflow"))?;
         match chunk_type {
             SPARSE_CHUNK_RAW => {
                 if payload_sz < out_bytes {
@@ -2155,7 +2178,7 @@ fn write_sparse_into_raw(
                 if payload_sz > out_bytes {
                     src.seek(SeekFrom::Current((payload_sz - out_bytes) as i64))?;
                 }
-                cur_out += out_bytes;
+                cur_out = next_out;
             }
             SPARSE_CHUNK_FILL => {
                 if payload_sz < 4 {
@@ -2168,28 +2191,26 @@ fn write_sparse_into_raw(
                 if payload_sz > 4 {
                     src.seek(SeekFrom::Current((payload_sz - 4) as i64))?;
                 }
-                if fill_val != 0 {
-                    dst.seek(SeekFrom::Start(cur_out))?;
-                    let pattern = fill_val.to_le_bytes();
-                    let mut fill_buf = vec![0u8; COPY_BUF_SIZE];
-                    for chunk in fill_buf.as_chunks_mut::<4>().0 {
-                        *chunk = pattern;
-                    }
-                    let mut rem = out_bytes;
-                    while rem > 0 {
-                        sink.check_canceled()?;
-                        let n = (rem as usize).min(fill_buf.len());
-                        dst.write_all(&fill_buf[..n])?;
-                        rem -= n as u64;
-                    }
+                dst.seek(SeekFrom::Start(cur_out))?;
+                let pattern = fill_val.to_le_bytes();
+                let mut fill_buf = vec![0u8; COPY_BUF_SIZE];
+                for chunk in fill_buf.as_chunks_mut::<4>().0 {
+                    *chunk = pattern;
                 }
-                cur_out += out_bytes;
+                let mut rem = out_bytes;
+                while rem > 0 {
+                    sink.check_canceled()?;
+                    let n = rem.min(fill_buf.len() as u64) as usize;
+                    dst.write_all(&fill_buf[..n])?;
+                    rem -= n as u64;
+                }
+                cur_out = next_out;
             }
             SPARSE_CHUNK_DONT_CARE => {
                 if payload_sz > 0 {
                     src.seek(SeekFrom::Current(payload_sz as i64))?;
                 }
-                cur_out += out_bytes;
+                cur_out = next_out;
             }
             SPARSE_CHUNK_CRC32 => {
                 if payload_sz > 0 {
@@ -2205,7 +2226,9 @@ fn write_sparse_into_raw(
         }
     }
 
-    let expected_end = dst_base_offset + total_blks * blk_sz;
+    let expected_end = dst_base_offset
+        .checked_add(total_blks * blk_sz)
+        .ok_or_else(|| CkError::invalid_format("sparse", "image size overflow"))?;
     Ok(cur_out.max(expected_end))
 }
 
@@ -2257,8 +2280,25 @@ pub fn merge_qcom_rawprogram(
     }
 
     fs::create_dir_all(out_dir)?;
+    // Validate all inputs before publishing any group. A group may replace one
+    // of its own parts after the last read, but must not overwrite another group.
+    let mut inputs = Vec::new();
+    for (key, parts) in &groups {
+        for part in parts {
+            sink.check_canceled()?;
+            let path = sanitize_rel_path(image_dir, &part.filename)?;
+            if parts.len() >= 2 && !path.is_file() {
+                return Err(CkError::NotFound(format!(
+                    "rawprogram partition chunk not found: {}",
+                    path.display()
+                )));
+            }
+            inputs.push((key.clone(), path));
+        }
+    }
     let mut outputs = Vec::new();
-
+    let mut plans = Vec::new();
+    let mut names = HashSet::new();
     for key in group_order {
         sink.check_canceled()?;
         let mut parts = match groups.remove(&key) {
@@ -2270,26 +2310,34 @@ pub fn merge_qcom_rawprogram(
         let base_sector = parts[0].start_sector;
         let safe_name = sanitize_single_filename(&format!("{key}.img"))?;
         let out_path = sanitize_rel_path(out_dir, &safe_name)?;
-        ensure_parent_dir(&out_path)?;
+        let name_key = if cfg!(windows) {
+            safe_name.to_lowercase()
+        } else {
+            safe_name.clone()
+        };
+        if !names.insert(name_key)
+            || same_file_identity(xml_path, &out_path)
+            || inputs
+                .iter()
+                .any(|(owner, path)| same_file_identity(path, &out_path) && owner != &key)
+        {
+            return Err(CkError::InvalidArgument(format!(
+                "rawprogram output conflicts with another input or output: {}",
+                out_path.display()
+            )));
+        }
+        plans.push((out_path, safe_name, parts, base_sector));
+    }
 
-        let mut out_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&out_path)?;
-
+    let mut staged = Vec::new();
+    for (out_path, safe_name, parts, base_sector) in plans {
+        sink.check_canceled()?;
+        let mut temp = temp_file_for(&out_path)?;
+        let out_file = temp.as_file_mut();
         let mut max_end = 0u64;
         for part in &parts {
             sink.check_canceled()?;
             let src_path = sanitize_rel_path(image_dir, &part.filename)?;
-            if !src_path.is_file() {
-                return Err(CkError::NotFound(format!(
-                    "rawprogram partition chunk not found: {}",
-                    src_path.display()
-                )));
-            }
-
             let mut src_file = File::open(&src_path)?;
             let src_len = src_file.seek(SeekFrom::End(0))?;
             let src_off = part
@@ -2328,7 +2376,7 @@ pub fn merge_qcom_rawprogram(
             };
 
             let part_end = if is_sparse {
-                write_sparse_into_raw(&mut src_file, src_off, &mut out_file, dst_off, sink)?
+                write_sparse_into_raw(&mut src_file, src_off, out_file, dst_off, sink)?
             } else {
                 let avail = src_len - src_off;
                 let to_copy = if part.num_partition_sectors > 0 {
@@ -2338,22 +2386,24 @@ pub fn merge_qcom_rawprogram(
                 };
                 src_file.seek(SeekFrom::Start(src_off))?;
                 out_file.seek(SeekFrom::Start(dst_off))?;
-                copy_exact_stream(&mut src_file, &mut out_file, to_copy, sink)?;
-                dst_off + to_copy
+                copy_exact_stream(&mut src_file, out_file, to_copy, sink)?;
+                dst_off.checked_add(to_copy).ok_or_else(|| {
+                    CkError::invalid_format("rawprogram", "output extent overflow")
+                })?
             };
 
-            let declared_end =
-                dst_off + part.num_partition_sectors.saturating_mul(part.sector_size);
+            let declared_end = part
+                .num_partition_sectors
+                .checked_mul(part.sector_size)
+                .and_then(|n| dst_off.checked_add(n))
+                .ok_or_else(|| CkError::invalid_format("rawprogram", "declared extent overflow"))?;
             max_end = max_end.max(part_end).max(declared_end);
         }
 
         // If merged output contains an ext4 superblock at offset 1024, extend to full fs size if needed
         if max_end >= 1082 {
             let mut sb = [0u8; 64];
-            if read_exact_at(&mut out_file, 1024, &mut sb).is_ok()
-                && sb[56] == 0x53
-                && sb[57] == 0xEF
-            {
+            if read_exact_at(out_file, 1024, &mut sb).is_ok() && sb[56] == 0x53 && sb[57] == 0xEF {
                 let total_blocks = u32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]) as u64;
                 let log_blk = u32::from_le_bytes([sb[24], sb[25], sb[26], sb[27]]);
                 if log_blk <= 6 {
@@ -2370,6 +2420,12 @@ pub fn merge_qcom_rawprogram(
             out_file.set_len(max_end)?;
         }
         out_file.sync_all()?;
+        staged.push((temp, out_path));
+    }
+
+    sink.check_canceled()?;
+    for (temp, out_path) in staged {
+        persist_temp_file(temp, &out_path)?;
         outputs.push(out_path);
     }
 
@@ -3024,6 +3080,36 @@ mod tests {
     }
 
     #[test]
+    fn romfs_rejects_out_of_bounds_lengths_and_short_padded_strings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bad.romfs");
+        let mut img = build_synthetic_romfs();
+        for size in [
+            0u32,
+            1,
+            15,
+            16,
+            17,
+            31,
+            32,
+            47,
+            49,
+            img.len() as u32 + 1,
+            u32::MAX,
+        ] {
+            img[8..12].copy_from_slice(&size.to_be_bytes());
+            fs::write(&path, &img).unwrap();
+            assert!(
+                matches!(
+                    extract_romfs(&path, &dir.path().join("out"), &NoopSink::new()),
+                    Err(CkError::InvalidFormat { .. })
+                ),
+                "size={size}"
+            );
+        }
+    }
+
+    #[test]
     fn romfs_extract_nested() {
         let dir = tempdir().unwrap();
         let img_path = dir.path().join("test.romfs");
@@ -3090,6 +3176,14 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, "info");
         assert_eq!(entries[1].path, "scripts/run.sh");
+        assert_eq!(
+            entries[0].compressed_size,
+            Some(entries[1].offset - entries[0].offset)
+        );
+        assert_eq!(
+            entries[1].compressed_size,
+            Some(fs::metadata(&mpk_path).unwrap().len() - entries[1].offset)
+        );
 
         let out_dir = dir.path().join("extracted");
         let extracted = extract_mpk(&mpk_path, &out_dir).unwrap();
@@ -3102,6 +3196,79 @@ mod tests {
             fs::read(out_dir.join("scripts").join("run.sh")).unwrap(),
             b"#!/bin/sh\necho hi\n"
         );
+    }
+
+    #[test]
+    fn legacy_mpk_reports_zip_compressed_size() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy.mpk");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file(
+                "data",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&[1; 4096]).unwrap();
+        writer.finish().unwrap();
+        let entries = inspect_mpk(&path).unwrap();
+        assert_eq!(entries[0].size, 4096);
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert_eq!(
+            entries[0].compressed_size,
+            Some(zip.by_index(0).unwrap().compressed_size())
+        );
+        assert!(entries[0].compressed_size.unwrap() < 4096);
+    }
+
+    #[test]
+    fn canceled_trim_discards_partially_copied_temp() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let input = vec![1; COPY_BUF_SIZE + 1];
+        fs::write(&src, &input).unwrap();
+        fs::write(&dst, b"before").unwrap();
+        let sink = RecordingSink::new(Some(5));
+        assert!(matches!(
+            trim_raw_image(&src, Some(&dst), 1, &sink),
+            Err(CkError::Canceled)
+        ));
+        assert_eq!(fs::read(src).unwrap(), input);
+        assert_eq!(fs::read(dst).unwrap(), b"before");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn trim_raw_image_keeps_data_through_alias_and_cleans_failed_output() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("raw.img");
+        fs::write(&src, b"data\0\0").unwrap();
+        let alias = dir.path().join("./raw.img");
+        assert_eq!(
+            trim_raw_image(&src, Some(&alias), 1, &NoopSink::new()).unwrap(),
+            (6, 4)
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"data");
+        let target = dir.path().join("dir");
+        fs::create_dir(&target).unwrap();
+        assert!(trim_raw_image(&src, Some(&target), 1, &NoopSink::new()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read(&src).unwrap(), b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trim_proc_fd_alias_preserves_source_data() {
+        use std::os::fd::AsRawFd;
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("raw.img");
+        fs::write(&src, b"data\0\0").unwrap();
+        let file = File::open(&src).unwrap();
+        let alias = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        trim_raw_image(&alias, Some(&src), 1, &NoopSink::new()).unwrap();
+        assert_eq!(fs::read(src).unwrap(), b"data");
     }
 
     #[test]
@@ -3124,6 +3291,39 @@ mod tests {
         assert_eq!(old2, 32 * 1024);
         assert_eq!(new2, 8192);
         assert_eq!(fs::metadata(&src).unwrap().len(), 8192);
+    }
+
+    #[test]
+    fn tar_forward_link_chains_require_an_archived_target() {
+        for missing in [false, true] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("links.tar");
+            let mut builder = tar::Builder::new(Vec::new());
+            for (name, target) in [("first", "next"), ("next", "data")] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(0);
+                h.set_entry_type(tar::EntryType::Link);
+                builder.append_link(&mut h, name, target).unwrap();
+            }
+            if !missing {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(3);
+                builder.append_data(&mut h, "data", &b"abc"[..]).unwrap();
+            }
+            fs::write(&path, builder.into_inner().unwrap()).unwrap();
+            let out = dir.path().join("out");
+            fs::create_dir(&out).unwrap();
+            fs::write(out.join("data"), b"stale").unwrap();
+            let result = extract_tar_safe(&path, &out, &NoopSink::new());
+            if missing {
+                assert!(matches!(result, Err(CkError::NotFound(_))));
+            } else {
+                assert_eq!(result.unwrap(), 3);
+                assert_eq!(fs::read(out.join("first")).unwrap(), b"abc");
+                fs::write(out.join("data"), b"updated").unwrap();
+                assert_eq!(fs::read(out.join("next")).unwrap(), b"updated");
+            }
+        }
     }
 
     #[test]
@@ -3236,7 +3436,7 @@ mod tests {
         );
     }
 
-    struct RecordingTarSink {
+    struct RecordingSink {
         percents: Mutex<Vec<f32>>,
         messages: Mutex<Vec<String>>,
         cancel_after_checks: Option<usize>,
@@ -3244,7 +3444,7 @@ mod tests {
         token: ck_common::CancelToken,
     }
 
-    impl RecordingTarSink {
+    impl RecordingSink {
         fn new(cancel_after_checks: Option<usize>) -> Self {
             Self {
                 percents: Mutex::new(Vec::new()),
@@ -3256,7 +3456,7 @@ mod tests {
         }
     }
 
-    impl ProgressSink for RecordingTarSink {
+    impl ProgressSink for RecordingSink {
         fn log(&self, _level: ck_common::LogLevel, _message: &str) {}
 
         fn progress(&self, percent: Option<f32>, message: &str) {
@@ -3319,7 +3519,7 @@ mod tests {
 
         // 1. Full extraction emits monotonic progress reaching 100.0%
         let out_ok = dir.path().join("out_ok");
-        let rec_sink = RecordingTarSink::new(None);
+        let rec_sink = RecordingSink::new(None);
         let count = extract_tar_safe(&tgz_path, &out_ok, &rec_sink).unwrap();
         assert_eq!(count, 2);
         assert_eq!(fs::read(out_ok.join("images/part_a.img")).unwrap(), payload);
@@ -3347,12 +3547,77 @@ mod tests {
 
         // 2. Mid-decompression cancellation returns CkError::Canceled cleanly
         let out_cancel = dir.path().join("out_cancel");
-        let cancel_sink = RecordingTarSink::new(Some(4));
+        let cancel_sink = RecordingSink::new(Some(4));
         let err = extract_tar_safe(&tgz_path, &out_cancel, &cancel_sink).unwrap_err();
         assert!(
             matches!(err, CkError::Canceled),
             "expected CkError::Canceled, got {err:?}"
         );
+    }
+
+    #[test]
+    fn same_dir_merge_stages_before_replacing_and_zero_fill_overwrites() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let xml = root.join("rawprogram.xml");
+        let out = root.join("system.img");
+        let part = root.join("fill.img");
+        fs::write(&out, b"abcdefgh1234").unwrap();
+        fs::write(&xml,r#"<program filename="system.img" label="system" start_sector="0" SECTOR_SIZE_IN_BYTES="4"/>
+            <program filename="fill.img" label="system" start_sector="1" SECTOR_SIZE_IN_BYTES="4"/>"#).unwrap();
+        let mut sparse = ANDROID_SPARSE_MAGIC.to_le_bytes().to_vec();
+        fs::write(&part, &sparse).unwrap();
+        assert!(merge_qcom_rawprogram(&xml, root, root, &NoopSink::new()).is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"abcdefgh1234");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        for value in [1u16, 0, 28, 12] {
+            sparse.extend(value.to_le_bytes());
+        }
+        for value in [4u32, 2, 2, 0] {
+            sparse.extend(value.to_le_bytes());
+        }
+        for value in [
+            SPARSE_CHUNK_FILL as u32,
+            1,
+            16,
+            0,
+            SPARSE_CHUNK_DONT_CARE as u32,
+            1,
+            12,
+        ] {
+            sparse.extend(value.to_le_bytes());
+        }
+        fs::write(&part, &sparse).unwrap();
+        let sink = RecordingSink::new(Some(8));
+        assert!(matches!(
+            merge_qcom_rawprogram(&xml, root, root, &sink),
+            Err(CkError::Canceled)
+        ));
+        assert_eq!(fs::read(&out).unwrap(), b"abcdefgh1234");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        merge_qcom_rawprogram(&xml, root, root, &NoopSink::new()).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"abcd\0\0\0\x001234");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn rawprogram_checks_other_groups_before_publishing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let xml = root.join("rawprogram.xml");
+        fs::write(root.join("a.img"), b"before").unwrap();
+        fs::write(root.join("x"), b"part").unwrap();
+        fs::write(
+            &xml,
+            r#"<program filename="x" label="a" start_sector="0"/>
+          <program filename="x" label="a" start_sector="1"/>
+          <program filename="a.img" label="b" start_sector="0"/>
+          <program filename="x" label="b" start_sector="1"/>"#,
+        )
+        .unwrap();
+        assert!(merge_qcom_rawprogram(&xml, root, root, &NoopSink::new()).is_err());
+        assert_eq!(fs::read(root.join("a.img")).unwrap(), b"before");
+        assert!(!root.join("b.img").exists());
     }
 
     #[test]
@@ -3383,6 +3648,42 @@ mod tests {
         assert_eq!(&bytes[0..4096], &vec![0x11u8; 4096][..]);
         assert_eq!(&bytes[4096..8192], &vec![0x00u8; 4096][..]);
         assert_eq!(&bytes[8192..12288], &vec![0x22u8; 4096][..]);
+    }
+
+    #[test]
+    fn pac_uses_both_high_words_and_checks_bounds() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("high.pac");
+        let mut buf = vec![0u8; PAC_HEADER_SIZE as usize + PAC_FILE_STRUCT_SIZE as usize];
+        buf[1076] = 1;
+        buf[1080..1084].copy_from_slice(&(PAC_HEADER_SIZE as u32).to_le_bytes());
+        buf[PAC_MAGIC_OFFSET..PAC_MAGIC_OFFSET + 4].copy_from_slice(&PAC_MAGIC.to_le_bytes());
+        let entry = &mut buf[PAC_HEADER_SIZE as usize..];
+        entry[0..4].copy_from_slice(&PAC_FILE_STRUCT_SIZE.to_le_bytes());
+        entry[516] = b'x';
+        entry[1532] = 2;
+        entry[1536] = 1;
+        entry[1540] = 3;
+        entry[1552] = 7;
+        assert_eq!(pac_payload_range(entry), ((1 << 32) + 7, (2 << 32) + 3));
+        let out = dir.path().join("out");
+        for (hi_size, hi_off) in [(1, 0), (0, 1)] {
+            buf[PAC_HEADER_SIZE as usize + 1532] = hi_size;
+            buf[PAC_HEADER_SIZE as usize + 1536] = hi_off;
+            fs::write(&path, &buf).unwrap();
+            assert!(matches!(
+                extract_pac(&path, &out, &NoopSink::new()),
+                Err(CkError::InvalidFormat { .. })
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start((1 << 32) + 7)).unwrap();
+            f.write_all(b"abc").unwrap();
+            extract_pac(&path, &out, &NoopSink::new()).unwrap();
+            assert_eq!(fs::read(out.join("x")).unwrap(), b"abc");
+        }
     }
 
     #[test]

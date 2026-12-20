@@ -1,5 +1,5 @@
 //! Deterministic Android sidecar updates. Existing rules have precedence.
-use crate::image::{check, invalid, put32, real_dir, save};
+use crate::image::{check, invalid, put32, real_dir, save, u32at, DIR, LINK, REG};
 use ck_common::{
     is_host_junk_name, parse_file_contexts, parse_fs_config, to_long_path, CkError, CkResult,
     FsConfigEntry,
@@ -166,6 +166,17 @@ pub fn repair_windows_symlinks(_root_dir: &Path) -> CkResult<usize> {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandleEx(
+        file: *mut std::ffi::c_void,
+        class: i32,
+        info: *mut std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
 pub fn ensure_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
     use std::ffi::c_void;
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
@@ -177,12 +188,6 @@ pub fn ensure_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
             info: *const u32,
             size: u32,
         ) -> i32;
-        fn GetFileInformationByHandleEx(
-            file: *mut c_void,
-            class: i32,
-            info: *mut u32,
-            size: u32,
-        ) -> i32;
     }
     let dir = to_long_path(dir);
     real_dir(&dir)?;
@@ -192,13 +197,14 @@ pub fn ensure_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
             .custom_flags(0x02000000 | 0x00200000)
             .open(&dir)
     };
-    let mut flags = 0u32;
     let Ok(read) = open(0x80) else {
         return Ok(false);
     };
-    // SAFETY: both handles outlive the calls, and FILE_CASE_SENSITIVE_INFO
-    // is a single DWORD. FileCaseSensitiveInfo has class value 23.
-    if unsafe { GetFileInformationByHandleEx(read.as_raw_handle(), 23, &mut flags, 4) } == 0 {
+    let mut flags = 0u32;
+    // SAFETY: FileCaseSensitiveInfo (23) writes one DWORD to the live buffer.
+    if unsafe { GetFileInformationByHandleEx(read.as_raw_handle(), 23, (&raw mut flags).cast(), 4) }
+        == 0
+    {
         return Ok(false);
     }
     if flags & 1 != 0 {
@@ -208,7 +214,12 @@ pub fn ensure_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
         return Ok(false);
     };
     flags |= 1;
+    // SAFETY: the handle stays open and FILE_CASE_SENSITIVE_INFO is one DWORD.
     Ok(unsafe { SetFileInformationByHandle(write.as_raw_handle(), 23, &flags, 4) } != 0)
+}
+#[cfg(any(target_os = "macos", test))]
+fn alternate_case_missing(stat: std::io::Result<fs::Metadata>) -> bool {
+    matches!(stat, Err(e) if e.kind() == ErrorKind::NotFound)
 }
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn probe_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
@@ -236,14 +247,13 @@ pub(crate) fn probe_dir_case_sensitive(dir: &Path) -> CkResult<bool> {
                     }
                 }
                 let _cleanup = ProbeCleanup(lower);
-                let case_insensitive = fs::symlink_metadata(&upper).is_ok();
-                return Ok(!case_insensitive);
+                return Ok(alternate_case_missing(fs::symlink_metadata(&upper)));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(_) => return Ok(true),
+            Err(_) => return Ok(false),
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -264,6 +274,16 @@ pub(crate) struct Source {
     pub link: Option<String>,
 }
 impl Source {
+    pub fn kind(&self) -> u16 {
+        if self.dir {
+            DIR
+        } else if self.link.is_some() {
+            LINK
+        } else {
+            REG
+        }
+    }
+
     pub fn default_rule(&self) -> FsConfigEntry {
         let bin = self
             .key
@@ -290,6 +310,7 @@ pub(crate) fn scan(
     let root_long = to_long_path(root);
     real_dir(&root_long)?;
     let mut result = Vec::new();
+    let mut keys = HashSet::new();
     for ent in WalkDir::new(&root_long)
         .follow_links(false)
         .sort_by_file_name()
@@ -311,6 +332,9 @@ pub(crate) fn scan(
             validate_component(s)?;
             key.push('/');
             key.push_str(s);
+        }
+        if !keys.insert(key.replace(' ', "_")) {
+            return Err(invalid(&format!("fs_config path collision at {key}")));
         }
         let ft = ent.file_type();
         let link = if ft.is_symlink() {
@@ -335,6 +359,55 @@ pub(crate) fn scan(
         });
     }
     Ok(result)
+}
+
+#[cfg(unix)]
+fn host_identity(path: &Path) -> CkResult<Option<[u64; 3]>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    Ok((m.is_file() && m.nlink() > 1).then_some([m.dev(), m.ino(), 0]))
+}
+
+#[cfg(windows)]
+fn host_identity(path: &Path) -> CkResult<Option<[u64; 3]>> {
+    use std::os::windows::io::AsRawHandle;
+    let file = fs::File::open(path)?;
+    let mut id = [0u64; 3];
+    // SAFETY: FileIdInfo (18) writes a volume serial and 128-bit file ID.
+    // The handle and the aligned 24-byte buffer live through the call.
+    if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, id.as_mut_ptr().cast(), 24) }
+        == 0
+    {
+        let err = std::io::Error::last_os_error();
+        // Some volumes do not implement FileIdInfo. Never merge on an
+        // unknown identity or silently swallow a genuine I/O error.
+        return match err.raw_os_error() {
+            Some(1 | 50 | 87) => Ok(None),
+            _ => Err(err.into()),
+        };
+    }
+    Ok((id[1] != 0 || id[2] != 0).then_some(id))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn host_identity(_: &Path) -> CkResult<Option<[u64; 3]>> {
+    Ok(None)
+}
+
+/// Only regular files share inode records. Count names in this tree, never
+/// the host link count, which may include links outside the partition.
+#[derive(Default)]
+pub(crate) struct Hardlinks(HashMap<[u64; 3], usize>);
+
+impl Hardlinks {
+    pub fn index(&mut self, s: &Source, next: usize) -> CkResult<usize> {
+        if s.kind() == REG {
+            if let Some(id) = host_identity(&s.path)? {
+                return Ok(*self.0.entry(id).or_insert(next));
+            }
+        }
+        Ok(next)
+    }
 }
 fn existing(path: &Path, contexts: bool) -> CkResult<(String, HashSet<String>, PatchReport)> {
     let (mut report, mut body, mut seen) = (PatchReport::default(), String::new(), HashSet::new());
@@ -378,19 +451,45 @@ pub fn patch_fs_config(
     Ok(report)
 }
 
+#[derive(Clone)]
+struct Label {
+    kind: Option<u16>,
+    context: String,
+}
+impl Label {
+    fn matches(&self, kind: u16) -> bool {
+        self.kind.is_none_or(|k| k == kind)
+    }
+}
+
 pub(crate) struct Labels {
-    exact: HashMap<String, String>,
-    patterns: Vec<(Regex, String)>,
+    exact: HashMap<String, Vec<Label>>,
+    patterns: Vec<(Regex, Label)>,
 }
 impl Labels {
     pub fn new(text: &str) -> Self {
-        let mut exact = HashMap::new();
+        let mut exact = HashMap::<String, Vec<Label>>::new();
         let mut patterns = Vec::new();
         for entry in parse_file_contexts(text) {
             let key = entry.regex_path;
             if entry.context.starts_with('-') {
                 continue;
             }
+            let kind = match entry.file_type.as_deref() {
+                None => None,
+                Some("--") => Some(REG),
+                Some("-d") => Some(DIR),
+                Some("-l") => Some(LINK),
+                Some("-c") => Some(0x2000),
+                Some("-b") => Some(0x6000),
+                Some("-p") => Some(0x1000),
+                Some("-s") => Some(0xc000),
+                Some(_) => continue,
+            };
+            let label = Label {
+                kind,
+                context: entry.context,
+            };
             // Avoid compiling hundreds of thousands of literal rules.
             let mut escaped = false;
             let pattern = key.chars().any(|c| {
@@ -406,28 +505,34 @@ impl Labels {
             });
             if pattern {
                 if let Ok(re) = Regex::new(&format!("^(?:{key})$")) {
-                    patterns.push((key.len(), re, entry.context.clone()));
+                    patterns.push((key.len(), re, label.clone()));
                 }
             }
-            exact.entry(key).or_insert(entry.context);
+            let rules = exact.entry(key).or_default();
+            if !rules.iter().any(|r| r.kind == kind) {
+                rules.push(label);
+                rules.sort_by_key(|r| r.kind.is_none());
+            }
         }
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.0));
+        patterns.sort_by_key(|p| (std::cmp::Reverse(p.0), p.2.kind.is_none()));
         Self {
             exact,
             patterns: patterns.into_iter().map(|(_, r, v)| (r, v)).collect(),
         }
     }
-    pub fn lookup(&self, path: &str) -> Option<&str> {
-        self.exact
-            .get(&literal(path))
-            .or_else(|| self.exact.get(path))
+    fn exact_label(&self, key: &str, kind: u16) -> Option<&Label> {
+        self.exact.get(key)?.iter().find(|r| r.matches(kind))
+    }
+    pub fn lookup(&self, path: &str, kind: u16) -> Option<&str> {
+        self.exact_label(&literal(path), kind)
+            .or_else(|| self.exact_label(path, kind))
             .or_else(|| {
                 self.patterns
                     .iter()
-                    .find(|(re, _)| re.is_match(path))
+                    .find(|(re, label)| label.matches(kind) && re.is_match(path))
                     .map(|(_, v)| v)
             })
-            .map(String::as_str)
+            .map(|label| label.context.as_str())
     }
 }
 pub fn patch_file_contexts(
@@ -450,16 +555,29 @@ pub fn patch_file_contexts(
     }
     extra.sort_by_key(|(k, _, _)| (std::cmp::Reverse(k.len()), *k));
     let mut siblings: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    for (key, val) in &labels.exact {
-        if let Some((parent, _)) = key.rsplit_once('/') {
-            *siblings.entry(parent).or_default().entry(val).or_default() += 1;
+    for (key, rules) in &labels.exact {
+        // A type-specific label must not leak into another kind by inference.
+        if let (Some((parent, _)), Some(rule)) = (
+            key.rsplit_once('/'),
+            rules.iter().find(|r| r.kind.is_none()),
+        ) {
+            *siblings
+                .entry(parent)
+                .or_default()
+                .entry(&rule.context)
+                .or_default() += 1;
         }
     }
     let mut inferred = HashMap::new();
     for src in scan(root_dir, partition_name, || Ok(()))? {
         let path = format!("/{}", src.key);
         let escaped = literal(&path);
-        if seen.contains(&path) || !seen.insert(escaped.clone()) {
+        let kind = src.kind();
+        if labels.exact_label(&escaped, kind).is_some()
+            || labels.exact_label(&path, kind).is_some()
+            || seen.contains(&path)
+            || !seen.insert(escaped.clone())
+        {
             continue;
         }
         let parent = path.rsplit_once('/').map_or("", |p| p.0);
@@ -467,15 +585,15 @@ pub fn patch_file_contexts(
             .iter()
             .find(|(_, r, _)| r.is_match(&path))
             .map(|(_, _, v)| v.as_str())
-            .or_else(|| labels.lookup(&path))
+            .or_else(|| labels.lookup(&path, kind))
             .or_else(|| {
                 siblings
                     .get(literal(parent).as_str())
                     .and_then(|v| v.iter().max_by_key(|(_, n)| *n).map(|(k, _)| *k))
             })
-            .or_else(|| labels.lookup(parent))
+            .or_else(|| labels.lookup(parent, DIR))
             .or_else(|| inferred.get(parent).map(String::as_str))
-            .or_else(|| labels.lookup("/"))
+            .or_else(|| labels.lookup("/", DIR))
             .unwrap_or("u:object_r:system_file:s0");
         body.push_str(&format!("{escaped} {ctx}\n"));
         if src.dir {
@@ -516,16 +634,78 @@ impl PackConfig {
             .or_else(|| if root { self.rules.get("") } else { None })
             .cloned()
             .unwrap_or_else(|| s.default_rule());
-        let label = self.labels.lookup(&format!("/{}", s.key)).or_else(|| {
-            if root {
-                self.labels.lookup("/")
-            } else {
-                None
-            }
-        });
+        let label = self
+            .labels
+            .lookup(&format!("/{}", s.key), s.kind())
+            .or_else(|| {
+                if root {
+                    self.labels.lookup("/", DIR)
+                } else {
+                    None
+                }
+            });
         (rule, label)
     }
 }
+fn validate_capability(value: &[u8]) -> CkResult<()> {
+    let revision = match value.len() {
+        12 => 1,
+        20 => 2,
+        24 => 3,
+        _ => return Err(invalid("invalid capability size")),
+    };
+    check(
+        u32at(value, 0) & !1 == revision << 24,
+        "invalid capability revision or flags",
+    )
+}
+
+// Keep the Android mask syntax whenever it represents every field exactly.
+// Otherwise one whitespace-free token preserves the complete Linux xattr.
+pub(crate) fn capability_token(value: &[u8]) -> CkResult<String> {
+    use std::fmt::Write;
+    validate_capability(value)?;
+    if u32at(value, 0) == 0x02000001 && u32at(value, 8) == 0 && u32at(value, 16) == 0 {
+        let mask = (u64::from(u32at(value, 12)) << 32) | u64::from(u32at(value, 4));
+        return Ok(format!("capabilities=0x{mask:x}"));
+    }
+    let mut token = String::from("capabilities=raw:");
+    for byte in value {
+        write!(token, "{byte:02x}").map_err(|_| invalid("capability encoding failed"))?;
+    }
+    Ok(token)
+}
+
+fn capability_value(token: &str) -> CkResult<Vec<u8>> {
+    let s = token.strip_prefix("capabilities=").unwrap_or(token);
+    if let Some(raw) = s.strip_prefix("raw:") {
+        check(
+            matches!(raw.len(), 24 | 40 | 48) && raw.is_ascii(),
+            "bad raw capability length",
+        )?;
+        let value = (0..raw.len())
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(&raw[i..i + 2], 16)
+                    .map_err(|_| invalid("bad raw capability hex"))
+            })
+            .collect::<CkResult<Vec<_>>>()?;
+        validate_capability(&value)?;
+        return Ok(value);
+    }
+    let mask = if let Some(hex) = s.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse()
+    }
+    .map_err(|_| invalid("invalid capabilities mask"))?;
+    let mut value = vec![0; 20];
+    put32(&mut value, 0, 0x02000001);
+    put32(&mut value, 4, mask as u32);
+    put32(&mut value, 12, (mask >> 32) as u32);
+    Ok(value)
+}
+
 pub(crate) type SecurityAttr = (&'static [u8], Vec<u8>);
 pub(crate) fn security_attrs(
     rule: &FsConfigEntry,
@@ -533,18 +713,7 @@ pub(crate) fn security_attrs(
 ) -> CkResult<Vec<SecurityAttr>> {
     let mut values = Vec::new();
     if let Some(s) = rule.capabilities.as_deref() {
-        let s = s.strip_prefix("capabilities=").unwrap_or(s);
-        let mask = if let Some(hex) = s.strip_prefix("0x") {
-            u64::from_str_radix(hex, 16)
-        } else {
-            s.parse()
-        }
-        .map_err(|_| invalid("invalid capabilities mask"))?;
-        let mut value = [0; 20];
-        put32(&mut value, 0, 0x02000001);
-        put32(&mut value, 4, mask as u32);
-        put32(&mut value, 12, (mask >> 32) as u32);
-        values.push((b"capability".as_slice(), value.to_vec()));
+        values.push((b"capability".as_slice(), capability_value(s)?));
     }
     if let Some(label) = label {
         check(!label.contains('\0'), "bad SELinux label")?;
@@ -589,6 +758,73 @@ mod tests {
 
         fn cancel_token(&self) -> &CancelToken {
             &self.token
+        }
+    }
+
+    #[test]
+    fn only_missing_alternate_case_proves_case_sensitivity() {
+        let dir = TempDir::new().unwrap();
+        assert!(!alternate_case_missing(fs::symlink_metadata(dir.path())));
+        assert!(alternate_case_missing(Err(ErrorKind::NotFound.into())));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::Other,
+        ] {
+            assert!(!alternate_case_missing(Err(kind.into())));
+        }
+    }
+
+    #[test]
+    fn typed_labels_match_only_the_requested_inode_type() {
+        let path = "/system/bin/app";
+        let labels = Labels::new("/system/bin/app -- u:object_r:app_exec:s0");
+        assert_eq!(labels.lookup(path, REG), Some("u:object_r:app_exec:s0"));
+        assert_eq!(labels.lookup(path, DIR), None);
+        assert_eq!(labels.lookup(path, LINK), None);
+        for (kind, flag) in [
+            (DIR, "-d"),
+            (LINK, "-l"),
+            (REG, "--"),
+            (0x2000, "-c"),
+            (0x6000, "-b"),
+            (0x1000, "-p"),
+            (0xc000, "-s"),
+        ] {
+            let labels = Labels::new(&format!(
+                "/system/bin/.* generic\n/system/bin/.* {flag} typed"
+            ));
+            assert_eq!(labels.lookup(path, kind), Some("typed"));
+            assert_eq!(
+                labels.lookup(path, if kind == DIR { REG } else { DIR }),
+                Some("generic")
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_keys_must_be_unique_before_patching() -> CkResult<()> {
+        let temp = TempDir::new()?;
+        let src = temp.path().join("src");
+        fs::create_dir(&src)?;
+        fs::write(src.join("a b"), "one")?;
+        fs::write(src.join("a_b"), "two")?;
+        let config = temp.path().join("system_fs_config");
+        fs::write(&config, "unchanged")?;
+        assert!(matches!(patch_fs_config(&src, &config, "system"),
+            Err(CkError::InvalidFormat { detail, .. }) if detail.contains("collision")));
+        assert_eq!(fs::read(&config)?, b"unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_raw_capabilities_are_rejected() {
+        for token in [
+            "raw:01",
+            "raw:0000000301000000020000000000000000000000",
+            "raw:00000002010000000200000000000000000000gg",
+        ] {
+            assert!(capability_value(token).is_err());
         }
     }
 

@@ -251,30 +251,36 @@ pub fn derive_partition_name(file_name: &str) -> String {
     file_name.to_string()
 }
 
-fn infer_dir_format(dir: &Path, parts_info: &PartsInfoMap, name: &str) -> (String, Option<String>) {
+pub(crate) fn infer_dir_format(
+    dir: &Path,
+    parts_info: &PartsInfoMap,
+    name: &str,
+) -> (String, Option<String>) {
     if let Some(rec) = parts_info.get(name) {
         if let Some(fs) = &rec.fs_type {
             return (fs.clone(), Some(fs.clone()));
         }
     }
-    if dir.join("boot_info.json").is_file() {
-        let is_vb = fs::read_to_string(dir.join("boot_info.json"))
+    if dir.join("boot_meta.json").is_file() {
+        let is_vb = fs::read(dir.join("boot_meta.json"))
             .ok()
-            .map(|s| {
-                s.contains("\"is_vendor_boot\": true") || s.contains("\"is_vendor_boot\":true")
-            })
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|meta| meta["info"]["is_vendor_boot"].as_bool())
             .unwrap_or(false);
         let fmt = if is_vb { "vendor_boot" } else { "boot" };
         return (fmt.to_string(), Some(fmt.to_string()));
     }
-    if dir.join("dtbo_info.json").is_file() {
+    if dir.join("dtbo_meta.json").is_file() {
         return ("dtbo".to_string(), Some("dtbo".to_string()));
     }
-    if dir.join("splash_meta.json").is_file()
-        || dir.join("guoke_meta.json").is_file()
-        || dir.join("0.bmp").is_file()
-    {
-        return ("logo".to_string(), Some("logo".to_string()));
+    for (marker, kind) in [
+        ("guoke_meta.json", "guoke_logo"),
+        ("splash_meta.json", "splash"),
+        ("0.bmp", "logo"),
+    ] {
+        if dir.join(marker).is_file() {
+            return (kind.into(), Some(kind.into()));
+        }
     }
     ("unknown".to_string(), None)
 }
@@ -876,7 +882,10 @@ fn append_super_sections(info: &ck_storage::SuperInfo, sections: &mut Vec<Detail
     }
 }
 
-fn inspect_file_sections(path: &Path) -> CkResult<(String, u64, Vec<DetailSection>)> {
+fn inspect_file_sections(
+    path: &Path,
+    file_name_hint: Option<&str>,
+) -> CkResult<(String, u64, Vec<DetailSection>)> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(CkError::InvalidArgument(format!(
@@ -885,7 +894,7 @@ fn inspect_file_sections(path: &Path) -> CkResult<(String, u64, Vec<DetailSectio
         )));
     }
     let size_bytes = meta.len();
-    let fmt = detect_file_format(path)?;
+    let fmt = ck_common::detect_format_with_name(path, file_name_hint)?;
     let mut format_str = fmt.as_str().to_string();
     let mut sections = Vec::new();
 
@@ -1205,21 +1214,29 @@ fn inspect_file_sections(path: &Path) -> CkResult<(String, u64, Vec<DetailSectio
 }
 
 pub fn inspect_file_full(path: &Path, compute_sha256: bool) -> CkResult<FileInspectResult> {
+    inspect_file_full_with_name(path, None, compute_sha256)
+}
+
+pub fn inspect_file_full_with_name(
+    path: &Path,
+    file_name_hint: Option<&str>,
+    compute_sha256: bool,
+) -> CkResult<FileInspectResult> {
     if !path.is_file() {
         return Err(CkError::NotFound(format!(
             "file not found: {}",
             path.display()
         )));
     }
-    let (format, size_bytes, sections) = inspect_file_sections(path)?;
+    let (format, size_bytes, sections) = inspect_file_sections(path, file_name_hint)?;
     let sha256 = if compute_sha256 {
         Some(sha256_file(path)?)
     } else {
         None
     };
-    let file_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let file_name = file_name_hint
+        .map(str::to_owned)
+        .or_else(|| path.file_name().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
     let mut details = vec![
@@ -1253,23 +1270,51 @@ pub fn inspect_partition_details(
     project: &str,
     part_name: &str,
 ) -> CkResult<PartitionDetails> {
-    let valid_part = validate_partition_name(part_name)?;
-    let work = project_work_dir(settings, project)?;
-    let out = project_output_dir(settings, project)?;
-    let config_dir = work.join(CONFIG_DIR_NAME);
-    let parts_info = load_parts_info(&config_dir);
+    let entry = select_entry(settings, project, part_name, None, true)?;
+    inspect_entry(settings, project, &entry)
+}
 
-    let partitions = scan_partitions(settings, project)?;
-    let matched = partitions
+fn select_entry(
+    settings: &KitchenSettings,
+    project: &str,
+    file_name: &str,
+    in_output: Option<bool>,
+    allow_logical: bool,
+) -> CkResult<PartitionEntry> {
+    let valid = validate_partition_name(file_name)?;
+    let entries = scan_partitions(settings, project)?;
+    let mut candidates = entries
         .iter()
-        .find(|p| p.file_name == valid_part)
-        .or_else(|| partitions.iter().find(|p| p.name == valid_part))
+        .filter(|p| in_output.is_none_or(|out| p.in_output == out));
+    candidates
+        .clone()
+        .find(|p| p.file_name == valid)
+        .or_else(|| candidates.find(|p| allow_logical && p.name == valid))
+        .cloned()
         .ok_or_else(|| {
             CkError::NotFound(format!(
-                "partition '{valid_part}' not found in project '{project}'"
+                "partition '{valid}' not found in project '{project}'"
             ))
-        })?;
+        })
+}
 
+pub fn inspect_partition_entry_details(
+    settings: &KitchenSettings,
+    project: &str,
+    file_name: &str,
+    in_output: Option<bool>,
+) -> CkResult<PartitionDetails> {
+    let entry = select_entry(settings, project, file_name, in_output, false)?;
+    inspect_entry(settings, project, &entry)
+}
+
+fn inspect_entry(
+    settings: &KitchenSettings,
+    project: &str,
+    matched: &PartitionEntry,
+) -> CkResult<PartitionDetails> {
+    let config_dir = project_config_dir(settings, project)?;
+    let parts_info = load_parts_info(&config_dir);
     let target = PathBuf::from(&matched.path);
     if target.is_dir() {
         let (size_bytes, files, dirs) = calc_dir_size(&target);
@@ -1338,7 +1383,7 @@ pub fn inspect_partition_details(
         });
     }
 
-    let (format, size_bytes, mut sections) = inspect_file_sections(&target)?;
+    let (format, size_bytes, mut sections) = inspect_file_sections(&target, None)?;
     sections.insert(
         0,
         DetailSection {
@@ -1348,11 +1393,7 @@ pub fn inspect_partition_details(
                 DetailRow::new("Path", target.display().to_string()),
                 DetailRow::new(
                     "Location",
-                    if out != work && target.starts_with(&out) {
-                        "output"
-                    } else {
-                        "work"
-                    },
+                    if matched.in_output { "output" } else { "work" },
                 ),
                 DetailRow::new(
                     "Size",
@@ -1370,12 +1411,31 @@ pub fn inspect_partition_details(
     })
 }
 
+pub fn delete_partition_entry(
+    settings: &KitchenSettings,
+    project: &str,
+    file_name: &str,
+    in_output: Option<bool>,
+) -> CkResult<()> {
+    let entry = select_entry(settings, project, file_name, in_output, false)?;
+    let path = Path::new(&entry.path);
+    if entry.kind == "directory" {
+        remove_dir_all_safe(path)
+    } else {
+        fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
 pub fn delete_partition(
     settings: &KitchenSettings,
     project: &str,
     part_name: &str,
 ) -> CkResult<()> {
     let valid_part = validate_partition_name(part_name)?;
+    if Path::new(&valid_part).extension().is_some() {
+        return delete_partition_entry(settings, project, &valid_part, None);
+    }
     let work = project_work_dir(settings, project)?;
     let out = project_output_dir(settings, project)?;
     let config_dir = work.join(CONFIG_DIR_NAME);
@@ -1481,14 +1541,30 @@ fn move_file_preserving(src: &Path, dst: &Path) -> CkResult<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
-            fs::remove_file(src)?;
-            Ok(())
-        }
+    let conflict = || {
+        CkError::InvalidArgument(format!(
+            "APK conflict: file already exists: {}",
+            dst.display()
+        ))
+    };
+    if dst.try_exists()? {
+        return Err(conflict());
     }
+    // Publish without replacing a concurrent backup or a freshly unpacked APK.
+    let mut staged = ck_common::io_util::temp_file_for(dst)?;
+    std::io::copy(&mut fs::File::open(src)?, &mut staged)?;
+    staged
+        .as_file()
+        .set_permissions(fs::metadata(src)?.permissions())?;
+    staged.persist_noclobber(dst).map_err(|err| {
+        if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            conflict()
+        } else {
+            err.error.into()
+        }
+    })?;
+    fs::remove_file(src)?;
+    Ok(())
 }
 
 pub fn remove_apks(

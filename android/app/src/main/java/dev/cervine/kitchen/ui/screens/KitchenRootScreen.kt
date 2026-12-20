@@ -1,6 +1,5 @@
 package dev.cervine.kitchen.ui.screens
 
-import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
@@ -81,6 +80,8 @@ import dev.cervine.kitchen.ui.theme.LocalKitchenColors
 import dev.cervine.kitchen.ui.theme.rememberKitchenDisplayFontFamily
 import kotlinx.coroutines.delay
 
+internal data class NavJumpEvent(val tab: Int, val seq: Long)
+
 /**
  * Adaptive Edge-to-Edge master shell for Cervine Kitchen:
  * - Layer 0: Full-bleed 3-tier AGSL aurora canvas recorded into [ambientBackdrop]
@@ -93,7 +94,7 @@ import kotlinx.coroutines.delay
 internal fun KitchenRootScreen(
     state: KitchenUiState,
     actions: KitchenActions,
-    initialTab: Int,
+    navJump: NavJumpEvent?,
     notificationsGranted: Boolean,
     batteryIgnored: Boolean,
     previewBackdropTone: CervineToneKind,
@@ -101,8 +102,7 @@ internal fun KitchenRootScreen(
     onRequestImportFile: () -> Unit,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onShareFile: (absPath: String) -> Unit,
-    onPickSingleFile: ((Uri) -> Unit) -> Unit,
-    onPickMultipleFiles: ((List<Uri>) -> Unit) -> Unit,
+    picker: ToolPicker,
     onCopyText: (String) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestBatteryWhitelist: () -> Unit,
@@ -116,15 +116,15 @@ internal fun KitchenRootScreen(
     val layoutDir = LocalLayoutDirection.current
 
     var selectedTab by rememberSaveable {
-        mutableStateOf(KitchenTab.entries.getOrElse(initialTab) { KitchenTab.WORKSPACE })
+        mutableStateOf(KitchenTab.WORKSPACE)
     }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showLogDrawer by remember { mutableStateOf(false) }
     var activeToast by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(initialTab) {
-        if (initialTab in KitchenTab.entries.indices) {
-            selectedTab = KitchenTab.entries[initialTab]
+    LaunchedEffect(navJump?.seq) {
+        navJump?.let { event ->
+            KitchenTab.entries.getOrNull(event.tab)?.let { selectedTab = it }
         }
     }
 
@@ -268,8 +268,7 @@ internal fun KitchenRootScreen(
                             KitchenTab.TOOLS -> ToolsTabScreen(
                                 state = state,
                                 actions = actions,
-                                onPickSingleFile = onPickSingleFile,
-                                onPickMultipleFiles = onPickMultipleFiles,
+                                picker = picker,
                                 onRequestExportFile = onRequestExportFile,
                                 onCopyText = onCopyText,
                             )
@@ -420,7 +419,7 @@ internal fun KitchenRootScreen(
                         detail = state.activeTask.message,
                         progress = state.activeTask.progressPct?.let { it / 100f },
                         stageLabel = if (state.activeTask.canceling) "取消中" else state.activeTask.stage,
-                        onCancel = if (state.activeTask.canceling) null else {
+                        onCancel = if (state.activeTask.canceling || state.activeTask.finishing) null else {
                             { actions.cancelActiveTask() }
                         },
                         backdrop = backdrop,

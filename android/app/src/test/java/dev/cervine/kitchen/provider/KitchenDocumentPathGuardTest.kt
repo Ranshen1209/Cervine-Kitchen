@@ -46,6 +46,49 @@ class KitchenDocumentPathGuardTest {
     }
 
     @Test
+    fun existingNamesKeepLeadingAndTrailingSpaces() {
+        val root = createWorkRoot()
+        for (name in listOf("boot.img", " boot.img", "boot.img ", " boot.img ")) {
+            val id = KitchenDocumentPathGuard.encodeExistingRelativePath(name)
+            assertEquals("work:$name", id)
+            assertEquals("work:", KitchenDocumentPathGuard.parentDocId(id))
+            // Win32 rejects opening names ending in a space.
+            if (File.separatorChar == '/' || !name.endsWith(' ')) {
+                val file = File(root, name).apply { writeText(name) }
+                assertEquals(id, KitchenDocumentPathGuard.resolveDirectChildDocIdIfSafe(root, "work:", file))
+                assertEquals(file, KitchenDocumentPathGuard.resolveExisting(root, id))
+                assertEquals(id, KitchenDocumentPathGuard.docIdForFile(root, file))
+            }
+        }
+    }
+
+    @Test
+    fun renamingSymlinkPreservesItsTargetAndOwnDocumentId() {
+        val root = createWorkRoot()
+        val target = File(root, "original.img").apply { mkdir() }
+        File(target, "data").writeText("keep")
+        val link = File(root, "alias.img")
+        try {
+            Files.createSymbolicLink(link.toPath(), target.toPath())
+        } catch (error: java.nio.file.FileSystemException) {
+            if (File.separatorChar == '/') throw error
+            // A Windows directory junction exercises the same rename without elevated privileges.
+            val process = ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J", "alias.img", "original.img")
+                .directory(root).start()
+            assertEquals(0, process.waitFor())
+        }
+        assertEquals("work:alias.img", KitchenDocumentPathGuard.docIdForFile(root, link))
+        val (source, dest) = KitchenDocumentPathGuard.resolveForRename(root, "work:alias.img", "moved.img")
+        assertEquals(link, source)
+        assertTrue(source.renameTo(dest))
+        assertTrue(Files.isSameFile(target.toPath(), dest.toPath()))
+        assertEquals("work:moved.img", KitchenDocumentPathGuard.docIdForFile(root, dest))
+        assertEquals("keep", File(dest, "data").readText())
+        Files.delete(dest.toPath())
+        assertEquals("keep", File(target, "data").readText())
+    }
+
+    @Test
     fun missingDocumentThrowsFileNotFoundException() {
         val workRoot = createWorkRoot()
         assertThrows<FileNotFoundException> {

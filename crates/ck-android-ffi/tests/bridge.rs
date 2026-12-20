@@ -133,6 +133,13 @@ fn editor_limits_sorted_entries_traversal_and_split_outputs() {
     );
     assert_eq!(entries[1]["name"], "z");
     let read = |limit| b.read_text_file("rom".into(), "system/etc/a".into(), limit);
+    for bad in ["a\0b", "a\u{1b}b", &"中".repeat(175_000)] {
+        assert!(write("system/etc/a", bad).is_err());
+        fs::write(root.join("system/etc/binary.bin"), bad).unwrap();
+        assert!(b
+            .read_text_file("rom".into(), "system/etc/binary.bin".into(), u64::MAX)
+            .is_err());
+    }
     assert_eq!(read(6).unwrap(), "中文");
     assert!(matches!(read(5), Err(FfiError::InvalidInput { .. })));
     assert!(matches!(
@@ -192,6 +199,37 @@ fn editor_limits_sorted_entries_traversal_and_split_outputs() {
     b.delete_workspace_entry("rom".into(), "system".into())
         .unwrap();
     assert!(!root.join("system").exists());
+}
+
+#[test]
+fn exact_partition_entry_and_filename_hint() {
+    let (dir, b) = project();
+    b.update_settings_json(r#"{"projectStructure":"split"}"#.into())
+        .unwrap();
+    let root = dir.path().join("work/rom");
+    fs::create_dir_all(root.join("system")).unwrap();
+    fs::create_dir_all(root.join("output")).unwrap();
+    fs::write(root.join("system.img"), [0; 4096]).unwrap();
+    fs::write(root.join("output/system.img"), [0; 8192]).unwrap();
+    for (output, size) in [(false, 4096), (true, 8192)] {
+        let result = parse(b.inspect_partition_entry_details_json(
+            "rom".into(),
+            "system.img".into(),
+            output,
+        ));
+        assert_eq!(result["sizeBytes"], size);
+    }
+    b.delete_partition_entry("rom".into(), "system.img".into(), true)
+        .unwrap();
+    assert!(root.join("system.img").is_file());
+    assert!(!root.join("output/system.img").exists());
+    assert!(root.join("system").is_dir());
+    let fd = root.join("42");
+    fs::write(&fd, [0; 4096]).unwrap();
+    let info =
+        parse(b.inspect_file_with_name_json(path(fd), Some("system.new.dat.br".into()), false));
+    assert_eq!(info["fileName"], "system.new.dat.br");
+    assert_ne!(info["format"], "unknown");
 }
 
 #[test]

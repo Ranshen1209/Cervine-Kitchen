@@ -17,6 +17,7 @@ const INLINE_XATTR: u8 = 1;
 const INLINE_DATA: u8 = 2;
 const INLINE_DENTRY: u8 = 4;
 const EXTRA_ATTR: u8 = 0x20;
+const F2FS_COMPR_FL: u32 = 0x0000_0004;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct F2fsSuperblockInfo {
@@ -346,6 +347,13 @@ impl Filesystem for F2fs {
         } else {
             0
         };
+        // Even clusters without COMPRESS_ADDR use cluster-aligned node
+        // capacities. A directory's compression flag is only an inheritance hint.
+        if u16at(&b, 0) & 0xf000 == REG
+            && (u32at(&b, 80) & F2FS_COMPR_FL != 0 || (extra >= 32 && u64at(&b, ADDRS + 24) != 0))
+        {
+            return Err(unsupported("compressed F2FS file"));
+        }
         let reserved = if self.sb.info.feature_flags & 0x40 != 0 {
             check(extra >= 4, "missing F2FS inline xattr size")?;
             u16at(&b, ADDRS + 2) as usize * 4

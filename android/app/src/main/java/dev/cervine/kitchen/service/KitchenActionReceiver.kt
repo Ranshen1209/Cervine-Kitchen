@@ -1,5 +1,6 @@
 package dev.cervine.kitchen.service
 
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -16,7 +17,9 @@ class KitchenActionReceiver : BroadcastReceiver() {
         val repo = CervineKitchenApp.from(context).repository
         when (action) {
             ACTION_CANCEL_TASK -> {
-                repo.cancelActiveTask()
+                val extraTaskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
+                val currentActiveTaskId = repo.uiState.value.activeTask.takeIf { it.running }?.taskId
+                if (extraTaskId == currentActiveTaskId) repo.cancelTask(extraTaskId)
             }
 
             ACTION_REFRESH_WIDGETS -> {
@@ -33,6 +36,21 @@ class KitchenActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        const val EXTRA_TASK_ID = "extra_task_id"
+
+        fun cancelPendingIntent(context: Context, taskId: String): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                taskId.hashCode(),
+                Intent(context, KitchenActionReceiver::class.java).apply {
+                    action = ACTION_CANCEL_TASK
+                    // Extras alone do not participate in PendingIntent identity.
+                    identifier = taskId
+                    putExtra(EXTRA_TASK_ID, taskId)
+                },
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+
         const val ACTION_CANCEL_TASK = "dev.cervine.kitchen.action.CANCEL_TASK"
         const val ACTION_REFRESH_WIDGETS = "dev.cervine.kitchen.action.REFRESH_WIDGETS"
         const val ACTION_WIDGET_PINNED = "dev.cervine.kitchen.action.WIDGET_PINNED"

@@ -96,13 +96,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$HOME/Android/Sdk}"
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            NDK_DIR="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+            NDK_DIR="$(find "${SDK_ROOT}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
-            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+            set +o pipefail
+            sdk_status=0
+            yes | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null || sdk_status=${PIPESTATUS[1]}
+            set -o pipefail
+            if [ "$sdk_status" -ne 0 ]; then
+              echo "::error::sdkmanager failed to install ndk;27.2.12479018 (exit $sdk_status)" >&2
+              exit "$sdk_status"
+            fi
+            NDK_DIR="${SDK_ROOT}/ndk/27.2.12479018"
           fi
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK_DIR"

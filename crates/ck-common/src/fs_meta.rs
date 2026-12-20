@@ -36,11 +36,29 @@ impl FsConfigEntry {
 pub struct FileContextEntry {
     pub regex_path: String,
     pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_type: Option<String>,
 }
 
 impl FileContextEntry {
+    pub fn new(pattern: impl Into<String>, context: impl Into<String>) -> Self {
+        Self {
+            regex_path: pattern.into(),
+            context: context.into(),
+            file_type: None,
+        }
+    }
+
+    pub fn with_file_type(mut self, file_type: impl Into<String>) -> Self {
+        self.file_type = Some(file_type.into());
+        self
+    }
+
     pub fn to_line(&self) -> String {
-        format!("{} {}", self.regex_path, self.context)
+        match &self.file_type {
+            Some(kind) => format!("{} {} {}", self.regex_path, kind, self.context),
+            None => format!("{} {}", self.regex_path, self.context),
+        }
     }
 }
 
@@ -97,9 +115,11 @@ pub fn parse_file_contexts(content: &str) -> Vec<FileContextEntry> {
         }
         let mut parts = line.split_whitespace();
         if let (Some(p), Some(ctx)) = (parts.next(), parts.next()) {
-            entries.push(FileContextEntry {
-                regex_path: p.to_string(),
-                context: ctx.to_string(),
+            entries.push(match (ctx, parts.next()) {
+                ("--" | "-d" | "-l" | "-c" | "-b" | "-p" | "-s", Some(label)) => {
+                    FileContextEntry::new(p, label).with_file_type(ctx)
+                }
+                _ => FileContextEntry::new(p, ctx),
             });
         }
     }
@@ -129,4 +149,25 @@ pub fn dedup_lines_preserve_order(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn qualifiers_survive_parse_and_write() {
+        let mut expected = vec![FileContextEntry::new("/plain", "u:object_r:file:s0")];
+        let mut text = String::from("/plain u:object_r:file:s0\n");
+        for kind in ["--", "-d", "-l", "-c", "-b", "-p", "-s"] {
+            text.push_str(&format!("/path {kind} u:object_r:test:s0\n"));
+            expected
+                .push(FileContextEntry::new("/path", "u:object_r:test:s0").with_file_type(kind));
+        }
+        let entries = parse_file_contexts(&text);
+        assert_eq!(entries, expected);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contexts");
+        write_file_contexts(&path, &entries).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
 }

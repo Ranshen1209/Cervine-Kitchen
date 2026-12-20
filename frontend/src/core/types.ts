@@ -159,6 +159,11 @@ export interface KeyValueRow {
   value: string;
 }
 
+export interface PartitionEntryQuery {
+  inOutput?: boolean;
+  exact?: boolean;
+}
+
 export interface PartitionDetails {
   name: string;
   format: string;
@@ -360,7 +365,7 @@ export interface Te2CilResponse {
 export interface MpkEntry {
   name: string;
   sizeBytes: number;
-  compressedBytes: number;
+  compressedBytes: number | null;
 }
 
 export interface MpkInspectResponse {
@@ -369,7 +374,7 @@ export interface MpkInspectResponse {
 
 /* 7. Jobs & real-time events */
 
-export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+export type JobStatus = 'queued' | 'running' | 'completed' | 'succeeded' | 'failed' | 'canceled';
 
 export interface JobInfo {
   id?: string;
@@ -379,6 +384,9 @@ export interface JobInfo {
   percent?: number | null;
   message?: string;
   startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  error?: string;
 }
 
 export interface JobsResponse {
@@ -424,9 +432,15 @@ export interface WorkspaceChangedEvent {
   project: string | null;
 }
 
+export interface ResyncEvent {
+  type: 'resync';
+  skipped: number;
+}
+
 export type ServerEvent =
   | JobStartedEvent
   | JobProgressEvent
   | JobLogEvent
   | JobFinishedEvent
-  | WorkspaceChangedEvent;
+  | WorkspaceChangedEvent
+  | ResyncEvent;

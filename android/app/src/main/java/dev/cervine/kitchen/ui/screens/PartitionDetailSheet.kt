@@ -73,12 +73,13 @@ fun PartitionDetailSheet(
     var details by remember { mutableStateOf<PartitionDetailsDto?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(partition?.name, partition?.kind, activeProject, reloadNonce) {
+    LaunchedEffect(partition?.fileName, partition?.inOutput, activeProject, reloadNonce) {
         val target = partition ?: return@LaunchedEffect
+        val project = activeProject ?: return@LaunchedEffect
         loading = true
         errorMessage = null
         details = null
-        actions.inspectPartitionDetails(target.name)
+        actions.inspectPartitionEntryDetails(project, target.fileName, target.inOutput)
             .onSuccess { result ->
                 details = result
                 loading = false
@@ -91,7 +92,7 @@ fun PartitionDetailSheet(
 
     WindowBottomSheet(
         show = partition != null,
-        title = active?.let { "分区 · ${it.name}" } ?: "分区详情",
+        title = active?.let { "分区 ${if (it.inOutput) "output/" else ""}${it.fileName}" } ?: "分区详情",
         onDismissRequest = onDismiss,
     ) {
         if (active == null) return@WindowBottomSheet

@@ -1,7 +1,7 @@
 //! Data is streamed first. With all extent index sizes known, assign NIDs,
 //! then emit directory name tables and the metadata area.
 use super::*;
-use crate::fs_patch::{scan, security_attrs, validate_component, PackConfig};
+use crate::fs_patch::{scan, security_attrs, validate_component, Hardlinks, PackConfig};
 use ck_common::FsConfigEntry;
 use std::{
     collections::HashMap,
@@ -314,22 +314,11 @@ pub fn pack_erofs_builtin(
     file.seek(SeekFrom::Start(first))?;
     let total = sources.len();
     check(total <= u32::MAX as usize, "too many EROFS inodes")?;
-    for (idx, s) in sources.into_iter().enumerate() {
+    let mut hardlinks = Hardlinks::default();
+    for (pos, s) in sources.into_iter().enumerate() {
         sink.check_canceled()?;
-        let (rule, label) = config.rule(&s, idx == 0);
-        let attrs = attributes(&rule, label)?;
-        check(
-            64 + attrs.len() <= bs as usize,
-            "inline attributes exceed block",
-        )?;
-        let link = s.link.as_ref().or(rule.symlink_target.as_ref());
-        let kind = if s.dir {
-            DIR
-        } else if link.is_some() {
-            LINK
-        } else {
-            REG
-        };
+        let idx = hardlinks.index(&s, nodes.len())?;
+        let kind = s.kind();
         let parent = if let Some((key, name)) = s.key.rsplit_once('/') {
             let p: usize = *paths
                 .get(key)
@@ -342,7 +331,16 @@ pub fn pack_erofs_builtin(
         } else {
             0
         };
-        let target = link.cloned();
+        if idx < nodes.len() {
+            nodes[idx].nlink += 1;
+            continue;
+        }
+        let (rule, label) = config.rule(&s, idx == 0);
+        let attrs = attributes(&rule, label)?;
+        check(
+            64 + attrs.len() <= bs as usize,
+            "inline attributes exceed block",
+        )?;
         let mut r = Record {
             nid: 0,
             kind,
@@ -357,7 +355,8 @@ pub fn pack_erofs_builtin(
             children: vec![],
         };
         if kind == LINK {
-            let bytes = target
+            let bytes = s
+                .link
                 .ok_or_else(|| invalid("missing symlink target"))?
                 .into_bytes();
             check(
@@ -381,11 +380,13 @@ pub fn pack_erofs_builtin(
             let mut input = File::open(&s.path)?;
             encode_file(&mut input, file, &mut r, &options, sink)?;
         }
-        paths.insert(s.key, idx);
+        if kind == DIR {
+            paths.insert(s.key, idx);
+        }
         nodes.push(r);
-        if idx % 128 == 0 {
+        if pos % 128 == 0 {
             sink.progress(
-                Some(80.0 * idx as f32 / total as f32),
+                Some(80.0 * pos as f32 / total as f32),
                 "Packing EROFS files",
             );
         }
@@ -456,7 +457,7 @@ pub fn pack_erofs_builtin(
     put32(&mut sb, 8, 3);
     sb[12] = bs.trailing_zeros() as u8;
     put16(&mut sb, 14, nodes[0].nid as u16);
-    put64(&mut sb, 16, total as u64);
+    put64(&mut sb, 16, nodes.len() as u64);
     put64(&mut sb, 24, opts.build_time);
     put32(&mut sb, 36, blocks);
     put32(&mut sb, 40, number(meta / bs)?);

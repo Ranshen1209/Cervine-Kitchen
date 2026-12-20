@@ -7,7 +7,7 @@ use ck_engine::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -92,16 +92,46 @@ impl ProgressSink for FfiProgressSink {
     }
 }
 
-type Tasks = Mutex<HashMap<String, CancelToken>>;
+const MAX_EARLY_CANCELS: usize = 128;
+const MAX_TEXT_BYTES: u64 = 512 * 1024;
+
+fn validate_text(content: &str) -> CkResult<()> {
+    if content.len() as u64 > MAX_TEXT_BYTES {
+        return Err(CkError::InvalidArgument("text exceeds 512 KiB".into()));
+    }
+    if content
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(CkError::InvalidArgument(
+            "binary control character in text".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tasks {
+    active: HashMap<String, CancelToken>,
+    // Kotlin uses one-shot UUIDs. Cancellations for tasks that never enter Rust expire FIFO.
+    early: VecDeque<String>,
+    // A late cancel for a completed call must not poison a retry with the same ID.
+    completed: VecDeque<String>,
+}
 
 struct TaskGuard<'a> {
-    tasks: &'a Tasks,
+    tasks: &'a Mutex<Tasks>,
     id: &'a str,
 }
 
 impl Drop for TaskGuard<'_> {
     fn drop(&mut self) {
-        self.tasks.lock().remove(self.id);
+        let mut tasks = self.tasks.lock();
+        tasks.active.remove(self.id);
+        if tasks.completed.len() == MAX_EARLY_CANCELS {
+            tasks.completed.pop_front();
+        }
+        tasks.completed.push_back(self.id.to_owned());
     }
 }
 
@@ -117,21 +147,23 @@ fn thread_count(max_threads: u32) -> usize {
     }
 }
 
-fn init_mobile_threads(max_threads: u32) -> usize {
-    let effective = thread_count(max_threads);
-    ck_common::set_compression_thread_limit(effective);
-    // Rayon can only install its process-wide pool once.
+// Payload extraction uses Rayon in both import and unpack. Each task keeps its
+// pool until completion, so changing the limit only affects subsequent tasks.
+fn payload_pool(threads: usize) -> Result<Arc<rayon::ThreadPool>, FfiError> {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(effective)
-        .build_global()
-        .ok();
-    effective
+        .num_threads(threads)
+        .build()
+        .map(Arc::new)
+        .map_err(|e| FfiError::Engine {
+            message: e.to_string(),
+        })
 }
 
 #[derive(uniffi::Object)]
 pub struct KitchenBridge {
     engine: KitchenEngine,
-    active_tasks: Tasks,
+    active_tasks: Mutex<Tasks>,
+    payload_pool: Mutex<Arc<rayon::ThreadPool>>,
     // Settings and project selection share the same on-disk configuration file.
     config_lock: Mutex<()>,
 }
@@ -146,12 +178,16 @@ impl KitchenBridge {
         let token = CancelToken::new();
         {
             let mut tasks = self.active_tasks.lock();
-            if task_id.trim().is_empty() || tasks.contains_key(task_id) {
+            if task_id.trim().is_empty() || tasks.active.contains_key(task_id) {
                 return Err(
                     CkError::InvalidArgument("empty or already active task ID".into()).into(),
                 );
             }
-            tasks.insert(task_id.into(), token.clone());
+            if let Some(pos) = tasks.early.iter().position(|id| id == task_id) {
+                tasks.early.remove(pos);
+                token.cancel();
+            }
+            tasks.active.insert(task_id.into(), token.clone());
         }
         let _guard = TaskGuard {
             tasks: &self.active_tasks,
@@ -163,6 +199,7 @@ impl KitchenBridge {
             stage: task_id.into(),
         };
         // Callbacks may reenter cancel_task. Never hold the task map while calling them.
+        sink.check_canceled()?;
         sink.progress(Some(0.0), "Starting");
         sink.check_canceled()?;
         Ok(f(&sink)?)
@@ -183,10 +220,11 @@ impl KitchenBridge {
             project_root(&self.engine.settings(), name)?;
         }
         patch.threads = patch.threads.map(|n| thread_count(n.min(16) as u32));
-        let limit = patch.threads;
+        let pool = patch.threads.map(payload_pool).transpose()?;
         let updated = self.engine.update_settings(patch)?;
-        if let Some(n) = limit {
-            ck_common::set_compression_thread_limit(n);
+        if let Some(pool) = pool {
+            ck_common::set_compression_thread_limit(updated.threads);
+            *self.payload_pool.lock() = pool;
         }
         Ok(updated)
     }
@@ -214,14 +252,17 @@ impl KitchenBridge {
             KitchenSettings::default()
         };
         settings.work_root = root.display().to_string();
-        let effective = init_mobile_threads(max_threads);
-        if settings.threads == 0 {
+        let effective = thread_count(max_threads);
+        if settings.threads == 0 || max_threads != 0 {
             settings.threads = effective;
         }
+        let pool = payload_pool(effective)?;
         settings.save(&path)?;
+        ck_common::set_compression_thread_limit(effective);
         Ok(Arc::new(Self {
             engine: KitchenEngine::new(settings, Some(path)),
             active_tasks: Mutex::default(),
+            payload_pool: Mutex::new(pool),
             config_lock: Mutex::default(),
         }))
     }
@@ -256,12 +297,22 @@ impl KitchenBridge {
     }
 
     pub fn cancel_task(&self, task_id: String) -> bool {
-        if let Some(token) = self.active_tasks.lock().get(&task_id) {
+        let mut tasks = self.active_tasks.lock();
+        if let Some(token) = tasks.active.get(&task_id) {
             token.cancel();
-            true
-        } else {
-            false
+            return true;
         }
+        if !task_id.trim().is_empty()
+            && !tasks.early.contains(&task_id)
+            && !tasks.completed.contains(&task_id)
+        {
+            if tasks.early.len() == MAX_EARLY_CANCELS {
+                tasks.early.pop_front();
+            }
+            tasks.early.push_back(task_id);
+        }
+        // Preserve the original return contract: true only for a running task.
+        false
     }
 
     pub fn workspace_storage_stats_json(&self) -> Result<String, FfiError> {
@@ -341,6 +392,30 @@ impl KitchenBridge {
         Ok(self.engine.delete_partition(&project, &part_name)?)
     }
 
+    pub fn inspect_partition_entry_details_json(
+        &self,
+        project: String,
+        file_name: String,
+        in_output: bool,
+    ) -> Result<String, FfiError> {
+        encode(self.engine.inspect_partition_entry_details(
+            &project,
+            &file_name,
+            Some(in_output),
+        )?)
+    }
+
+    pub fn delete_partition_entry(
+        &self,
+        project: String,
+        file_name: String,
+        in_output: bool,
+    ) -> Result<(), FfiError> {
+        Ok(self
+            .engine
+            .delete_partition_entry(&project, &file_name, Some(in_output))?)
+    }
+
     pub fn list_dir_entries_json(
         &self,
         project: String,
@@ -378,6 +453,7 @@ impl KitchenBridge {
     ) -> Result<String, FfiError> {
         let root = project_root(&self.engine.settings(), &project)?;
         let path = checked_path(&root, &rel_path, Access::File)?;
+        let max_bytes = max_bytes.min(MAX_TEXT_BYTES);
         let meta = fs::metadata(&path)?;
         if !meta.is_file() || meta.len() > max_bytes {
             return Err(
@@ -392,9 +468,11 @@ impl KitchenBridge {
         if bytes.len() as u64 > max_bytes {
             return Err(CkError::InvalidArgument("file exceeds maxBytes".into()).into());
         }
-        String::from_utf8(bytes).map_err(|_| FfiError::InvalidInput {
+        let content = String::from_utf8(bytes).map_err(|_| FfiError::InvalidInput {
             message: "file is not UTF-8".into(),
-        })
+        })?;
+        validate_text(&content)?;
+        Ok(content)
     }
 
     pub fn write_text_file(
@@ -403,6 +481,7 @@ impl KitchenBridge {
         rel_path: String,
         content: String,
     ) -> Result<(), FfiError> {
+        validate_text(&content)?;
         let root = project_root(&self.engine.settings(), &project)?;
         let path = checked_path(&root, &rel_path, Access::File)?;
         let parent = path
@@ -492,7 +571,8 @@ impl KitchenBridge {
     ) -> Result<Vec<String>, FfiError> {
         self.with_task(&task_id, callback, |sink| {
             let req = serde_json::from_str(&req_json)?;
-            let result = self.engine.import_source_sync(&project, &req, sink)?;
+            let pool = self.payload_pool.lock().clone();
+            let result = pool.install(|| self.engine.import_source_sync(&project, &req, sink))?;
             Ok(paths_to_strings(result))
         })
     }
@@ -506,7 +586,9 @@ impl KitchenBridge {
     ) -> Result<Vec<String>, FfiError> {
         self.with_task(&task_id, callback, |sink| {
             let req = serde_json::from_str(&req_json)?;
-            let result = self.engine.unpack_partitions_sync(&project, &req, sink)?;
+            let pool = self.payload_pool.lock().clone();
+            let result =
+                pool.install(|| self.engine.unpack_partitions_sync(&project, &req, sink))?;
             Ok(paths_to_strings(result))
         })
     }
@@ -651,6 +733,19 @@ impl KitchenBridge {
         encode(self.engine.inspect_file(Path::new(&path), compute_sha256)?)
     }
 
+    pub fn inspect_file_with_name_json(
+        &self,
+        path: String,
+        file_name_hint: Option<String>,
+        compute_sha256: bool,
+    ) -> Result<String, FfiError> {
+        encode(self.engine.inspect_file_full_with_name(
+            Path::new(&path),
+            file_name_hint.as_deref(),
+            compute_sha256,
+        )?)
+    }
+
     pub fn byte_calc_json(&self, value: String, unit: String) -> Result<String, FfiError> {
         let result = ck_oem::calculate_bytes(&value, &unit)?;
         encode(result)
@@ -694,6 +789,15 @@ impl KitchenBridge {
 
     pub fn inspect_mpk_json(&self, path: String) -> Result<String, FfiError> {
         let entries = ck_oem::inspect_mpk(Path::new(&path))?;
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                json!({
+                    "path": entry.path, "compress": entry.compress, "offset": entry.offset,
+                    "size": entry.size, "compressedBytes": entry.compressed_size,
+                })
+            })
+            .collect();
         encode(json!({"entries":entries}))
     }
 
@@ -869,6 +973,17 @@ mod tests {
     }
 
     #[test]
+    fn text_guard_rejects_binary_and_oversized_utf8() {
+        assert!(validate_text("a\t\r\n文本").is_ok());
+        for control in ['\0', '\u{1b}', '\u{7f}'] {
+            assert!(validate_text(&format!("abc{control}")).is_err());
+        }
+        let limit = "é".repeat(MAX_TEXT_BYTES as usize / 2);
+        assert!(validate_text(&limit).is_ok());
+        assert!(validate_text(&(limit + "x")).is_err());
+    }
+
+    #[test]
     fn duplicate_tasks_cannot_replace_tokens_and_panics_unregister() {
         let temp = tempfile::tempdir().unwrap();
         let bridge = KitchenBridge::new(
@@ -903,7 +1018,14 @@ mod tests {
             let _ = bridge.with_task::<()>("id", callback.clone(), |_| panic!("test cleanup"));
         }));
         assert!(panic.is_err());
-        assert!(!bridge.cancel_task("id".into()));
+        assert!(!bridge.cancel_task("early".into()));
+        assert!(matches!(
+            bridge.with_task::<()>("early", callback.clone(), |_| panic!(
+                "pre-canceled task ran"
+            )),
+            Err(FfiError::Canceled { .. })
+        ));
+        assert_eq!(bridge.payload_pool.lock().current_num_threads(), 16);
         bridge
             .with_task("id", callback, |sink| sink.check_canceled())
             .unwrap();

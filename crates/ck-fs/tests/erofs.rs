@@ -276,6 +276,78 @@ fn windows_repair_is_idempotent_and_does_not_change_hardlink() -> CkResult<()> {
 }
 
 #[test]
+fn long_prefixes_resolve_shared_and_inline_security_attributes() -> CkResult<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path();
+    let path = base.join("prefix.img");
+    let mut b = vec![0; 4096 * 4];
+    let sb = &mut b[1024..];
+    Le::write_u32(sb, 0xe0f5e1e2);
+    sb[12] = 12;
+    Le::write_u16(&mut sb[14..], 1);
+    Le::write_u64(&mut sb[16..], 1);
+    Le::write_u32(&mut sb[36..], 4);
+    Le::write_u32(&mut sb[40..], 1);
+    Le::write_u32(&mut sb[44..], 2);
+    Le::write_u32(&mut sb[80..], 0x40);
+    sb[91] = 2;
+    Le::write_u32(&mut sb[92..], 12288 / 4);
+    // Records start on 4-byte boundaries. Their length includes the base index.
+    b[12288..12296].copy_from_slice(b"\x04\0\x06sel\0\0");
+    b[12296..12309].copy_from_slice(b"\x0b\0\x06capability");
+    let root = &mut b[4096 + 32..];
+    Le::write_u16(&mut root[2..], 8);
+    Le::write_u16(&mut root[4..], 0x41ed);
+    root[36] = 1;
+    root[48..52].copy_from_slice(&[0, 0x81, 20, 0]);
+    Le::write_u32(&mut root[52..], 0x02000001);
+    Le::write_u32(&mut root[56..], 42);
+    let label = b"u:object_r:system_file:s0\0";
+    let ea = &mut b[8192..];
+    ea[..4].copy_from_slice(&[4, 0x80, label.len() as u8, 0]);
+    ea[4..8].copy_from_slice(b"inux");
+    ea[8..8 + label.len()].copy_from_slice(label);
+    for packed in [false, true] {
+        if packed {
+            Le::write_u32(&mut b[1024 + 80..], 0x60);
+            Le::write_u32(&mut b[1024 + 92..], 0);
+            Le::write_u64(&mut b[1024 + 96..], 8);
+            let inode = &mut b[4096 + 8 * 32..];
+            Le::write_u16(&mut inode[4..], 0x81a4);
+            Le::write_u32(&mut inode[8..], 21);
+            Le::write_u32(&mut inode[16..], 3);
+        }
+        fs::write(&path, &b)?;
+        extract_erofs(
+            &path,
+            &base.join(packed.to_string()),
+            base,
+            "p",
+            &NoopSink::new(),
+        )?;
+        assert_eq!(
+            fs::read_to_string(base.join("p_file_contexts"))?,
+            "/p u:object_r:system_file:s0\n"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("p_fs_config"))?,
+            "p 0 0 0755 capabilities=0x2a\n"
+        );
+    }
+    b[8193] = 0x82;
+    fs::write(&path, &b)?;
+    assert!(extract_erofs(&path, &base.join("bad"), base, "p", &NoopSink::new()).is_err());
+    b[8193] = 0x80;
+    Le::write_u32(&mut b[1024 + 92..], u32::MAX);
+    for plain in [false, true] {
+        Le::write_u32(&mut b[1024 + 8..], if plain { 0x10 } else { 0 });
+        fs::write(&path, &b)?;
+        assert!(inspect_erofs(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_chunk_indexes_and_shared_security_attr() -> CkResult<()> {
     // One compact directory with inline dirents, one chunked file with a hole.
     let tmp = tempfile::tempdir()?;

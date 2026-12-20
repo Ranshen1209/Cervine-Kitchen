@@ -93,9 +93,39 @@ import dev.cervine.kitchen.ui.effects.KitchenInsetShape
 import dev.cervine.kitchen.ui.effects.kitchenClippedBorder
 import dev.cervine.kitchen.ui.theme.LocalKitchenColors
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 import top.yukonga.miuix.kmp.extra.WindowBottomSheet
 
-private enum class KitchenToolKind(
+@Serializable
+internal data class ToolPickRequest(
+    val tool: KitchenToolKind,
+    val computeSha256: Boolean = true,
+    val mode: String = "inspect",
+    val alignBytes: Long = 4096L,
+    val flags: Int = 3,
+    val outputName: String = "",
+)
+
+internal data class ToolPickResult(val request: ToolPickRequest, val uris: List<Uri>)
+
+internal class ToolPicker(
+    val result: ToolPickResult?,
+    val launch: (ToolPickRequest) -> Unit,
+    val consume: (ToolPickResult) -> Unit,
+) {
+    @Composable
+    fun OnResult(tool: KitchenToolKind, apply: (ToolPickRequest, List<Uri>) -> Unit) {
+        LaunchedEffect(result) {
+            if (result != null && result.request.tool == tool) {
+                apply(result.request, result.uris)
+                consume(result)
+            }
+        }
+    }
+}
+
+@Serializable
+internal enum class KitchenToolKind(
     val title: String,
     val subtitle: String,
     val tone: BadgeTone,
@@ -170,11 +200,10 @@ private fun uriDisplayLabel(uri: Uri): String {
 }
 
 @Composable
-fun ToolsTabScreen(
+internal fun ToolsTabScreen(
     state: KitchenUiState,
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
-    onPickMultipleFiles: (onPicked: (List<Uri>) -> Unit) -> Unit,
+    picker: ToolPicker,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onCopyText: (String) -> Unit,
 ) {
@@ -187,7 +216,11 @@ fun ToolsTabScreen(
     }
     val displaySheetTool = activeSheetTool ?: lastSheetTool
 
-    LaunchedEffect(metrics.isWide) {
+    LaunchedEffect(picker.result, metrics.isWide) {
+        picker.result?.let { result ->
+            activeTool = result.request.tool
+            if (!metrics.isWide) activeSheetTool = activeTool
+        }
         if (metrics.isWide && activeSheetTool != null) {
             activeTool = activeSheetTool!!
             activeSheetTool = null
@@ -251,8 +284,7 @@ fun ToolsTabScreen(
                                 tool = activeTool,
                                 taskBusy = state.activeTask.running,
                                 actions = actions,
-                                onPickSingleFile = onPickSingleFile,
-                                onPickMultipleFiles = onPickMultipleFiles,
+                                picker = picker,
                                 onRequestExportFile = onRequestExportFile,
                                 onCopyText = onCopyText,
                             )
@@ -312,8 +344,7 @@ fun ToolsTabScreen(
                 tool = sheetTool,
                 taskBusy = state.activeTask.running,
                 actions = actions,
-                onPickSingleFile = onPickSingleFile,
-                onPickMultipleFiles = onPickMultipleFiles,
+                picker = picker,
                 onRequestExportFile = onRequestExportFile,
                 onCopyText = onCopyText,
             )
@@ -475,15 +506,14 @@ private fun ToolPanelContent(
     tool: KitchenToolKind,
     taskBusy: Boolean,
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
-    onPickMultipleFiles: (onPicked: (List<Uri>) -> Unit) -> Unit,
+    picker: ToolPicker,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onCopyText: (String) -> Unit,
 ) {
     when (tool) {
         KitchenToolKind.INSPECT -> FileInspectToolContent(
             actions = actions,
-            onPickSingleFile = onPickSingleFile,
+            picker = picker,
             onCopyText = onCopyText,
         )
 
@@ -495,24 +525,24 @@ private fun ToolPanelContent(
         KitchenToolKind.SPARSE_MERGE -> SparseMergeToolContent(
             taskBusy = taskBusy,
             actions = actions,
-            onPickMultipleFiles = onPickMultipleFiles,
+            picker = picker,
         )
 
         KitchenToolKind.RAW_TRIM -> RawTrimToolContent(
             taskBusy = taskBusy,
             actions = actions,
-            onPickSingleFile = onPickSingleFile,
+            picker = picker,
         )
 
         KitchenToolKind.FSTAB -> FstabToolContent(
             actions = actions,
-            onPickSingleFile = onPickSingleFile,
+            picker = picker,
             onCopyText = onCopyText,
         )
 
         KitchenToolKind.VBMETA -> VbmetaToolContent(
             actions = actions,
-            onPickSingleFile = onPickSingleFile,
+            picker = picker,
             onRequestExportFile = onRequestExportFile,
             onCopyText = onCopyText,
         )
@@ -524,7 +554,7 @@ private fun ToolPanelContent(
 
         KitchenToolKind.MPK -> MpkInspectToolContent(
             actions = actions,
-            onPickSingleFile = onPickSingleFile,
+            picker = picker,
             onCopyText = onCopyText,
         )
     }
@@ -533,7 +563,7 @@ private fun ToolPanelContent(
 @Composable
 private fun FileInspectToolContent(
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
+    picker: ToolPicker,
     onCopyText: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
@@ -544,12 +574,19 @@ private fun FileInspectToolContent(
     var result by remember { mutableStateOf<FileInspectResultDto?>(null) }
     var lastUri by remember { mutableStateOf<Uri?>(null) }
 
+    var inspectGeneration by remember { mutableLongStateOf(0L) }
+
     fun inspect(uri: Uri) {
+        val generation = ++inspectGeneration
+        val sha = computeSha256
         lastUri = uri
+        result = null
         loading = true
         error = null
         scope.launch {
-            actions.inspectUriFile(uri, computeSha256)
+            val response = actions.inspectUriFile(uri, sha)
+            if (lastUri != uri || inspectGeneration != generation) return@launch
+            response
                 .onSuccess { res ->
                     result = res
                     loading = false
@@ -559,6 +596,11 @@ private fun FileInspectToolContent(
                     loading = false
                 }
         }
+    }
+
+    picker.OnResult(KitchenToolKind.INSPECT) { request, uris ->
+        computeSha256 = request.computeSha256
+        inspect(uris.first())
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -580,7 +622,7 @@ private fun FileInspectToolContent(
                 style = ButtonStyle.PRIMARY,
                 enabled = !loading,
                 modifier = Modifier.weight(1f),
-                onClick = { onPickSingleFile { uri -> inspect(uri) } },
+                onClick = { picker.launch(ToolPickRequest(KitchenToolKind.INSPECT, computeSha256)) },
             )
             if (lastUri != null) {
                 KitchenButton(
@@ -769,11 +811,16 @@ private fun ByteCalculatorToolContent(
 private fun SparseMergeToolContent(
     taskBusy: Boolean,
     actions: KitchenActions,
-    onPickMultipleFiles: (onPicked: (List<Uri>) -> Unit) -> Unit,
+    picker: ToolPicker,
 ) {
     val c = LocalKitchenColors.current
     var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var outputFileName by rememberSaveable { mutableStateOf("merged_super.img") }
+
+    picker.OnResult(KitchenToolKind.SPARSE_MERGE) { request, uris ->
+        outputFileName = request.outputName
+        pickedUris = uris
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -789,11 +836,7 @@ private fun SparseMergeToolContent(
                 enabled = !taskBusy,
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    onPickMultipleFiles { uris ->
-                        if (uris.isNotEmpty()) {
-                            pickedUris = uris
-                        }
-                    }
+                    picker.launch(ToolPickRequest(KitchenToolKind.SPARSE_MERGE, outputName = outputFileName))
                 },
             )
             KitchenPill(
@@ -847,12 +890,20 @@ private fun SparseMergeToolContent(
 private fun RawTrimToolContent(
     taskBusy: Boolean,
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
+    picker: ToolPicker,
 ) {
     val c = LocalKitchenColors.current
     var pickedUri by remember { mutableStateOf<Uri?>(null) }
     var alignBytes by rememberSaveable { mutableLongStateOf(4096L) }
     var outputFileName by rememberSaveable { mutableStateOf("trimmed.img") }
+
+    picker.OnResult(KitchenToolKind.RAW_TRIM) { request, uris ->
+        val uri = uris.first()
+        pickedUri = uri
+        alignBytes = request.alignBytes
+        val base = uriDisplayLabel(uri).substringBeforeLast('.')
+        outputFileName = if (base.isNotBlank()) "${base}_trimmed.img" else request.outputName
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         KitchenButton(
@@ -863,13 +914,7 @@ private fun RawTrimToolContent(
             enabled = !taskBusy,
             modifier = Modifier.fillMaxWidth(),
             onClick = {
-                onPickSingleFile { uri ->
-                    pickedUri = uri
-                    val base = uriDisplayLabel(uri).substringBeforeLast('.')
-                    if (base.isNotBlank()) {
-                        outputFileName = "${base}_trimmed.img"
-                    }
-                }
+                picker.launch(ToolPickRequest(KitchenToolKind.RAW_TRIM, alignBytes = alignBytes, outputName = outputFileName))
             },
         )
 
@@ -924,7 +969,7 @@ private fun RawTrimToolContent(
 @Composable
 private fun FstabToolContent(
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
+    picker: ToolPicker,
     onCopyText: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
@@ -935,12 +980,18 @@ private fun FstabToolContent(
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<FstabEditResultDto?>(null) }
 
+    var inspectGeneration by remember { mutableLongStateOf(0L) }
+
     fun runFstab(uri: Uri, targetMode: String) {
+        val generation = ++inspectGeneration
+        result = null
         pickedUri = uri
         loading = true
         error = null
         scope.launch {
-            actions.editFstabUri(uri, targetMode, dryRun = true)
+            val response = actions.editFstabUri(uri, targetMode, dryRun = true)
+            if (pickedUri != uri || inspectGeneration != generation) return@launch
+            response
                 .onSuccess { res ->
                     result = res
                     loading = false
@@ -950,6 +1001,11 @@ private fun FstabToolContent(
                     loading = false
                 }
         }
+    }
+
+    picker.OnResult(KitchenToolKind.FSTAB) { request, uris ->
+        mode = request.mode
+        runFstab(uris.first(), mode)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -975,7 +1031,7 @@ private fun FstabToolContent(
                 style = ButtonStyle.PRIMARY,
                 enabled = !loading,
                 modifier = Modifier.weight(1f),
-                onClick = { onPickSingleFile { uri -> runFstab(uri, mode) } },
+                onClick = { picker.launch(ToolPickRequest(KitchenToolKind.FSTAB, mode = mode)) },
             )
             if (pickedUri != null) {
                 KitchenButton(
@@ -1021,7 +1077,7 @@ private fun FstabToolContent(
 @Composable
 private fun VbmetaToolContent(
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
+    picker: ToolPicker,
     onRequestExportFile: (absPath: String, suggestedName: String) -> Unit,
     onCopyText: (String) -> Unit,
 ) {
@@ -1036,16 +1092,25 @@ private fun VbmetaToolContent(
     var outputFileName by rememberSaveable { mutableStateOf("vbmeta_patched.img") }
     var patchedFilePath by remember { mutableStateOf<String?>(null) }
 
+    var inspectGeneration by remember { mutableLongStateOf(0L) }
+    var inspectedUri by remember { mutableStateOf<Uri?>(null) }
+
     fun inspectVbmeta(uri: Uri) {
+        val generation = ++inspectGeneration
+        info = null
+        inspectedUri = null
         pickedUri = uri
         patchedFilePath = null
         loading = true
         error = null
         scope.launch {
-            actions.inspectVbmetaUri(uri)
+            val response = actions.inspectVbmetaUri(uri)
+            if (pickedUri != uri || inspectGeneration != generation) return@launch
+            response
                 .onSuccess { res ->
                     info = res
-                    selectedFlags = res.flags
+                    inspectedUri = uri
+                    selectedFlags = res.flags.toInt()
                     loading = false
                 }
                 .onFailure { err ->
@@ -1055,6 +1120,12 @@ private fun VbmetaToolContent(
         }
     }
 
+    picker.OnResult(KitchenToolKind.VBMETA) { request, uris ->
+        outputFileName = request.outputName
+        selectedFlags = request.flags
+        inspectVbmeta(uris.first())
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         KitchenButton(
             text = if (loading) "读取中..." else "选择文件",
@@ -1062,7 +1133,9 @@ private fun VbmetaToolContent(
             style = ButtonStyle.PRIMARY,
             enabled = !loading && !patching,
             modifier = Modifier.fillMaxWidth(),
-            onClick = { onPickSingleFile { uri -> inspectVbmeta(uri) } },
+            onClick = {
+                picker.launch(ToolPickRequest(KitchenToolKind.VBMETA, flags = selectedFlags, outputName = outputFileName))
+            },
         )
 
         if (!error.isNullOrBlank()) {
@@ -1091,7 +1164,7 @@ private fun VbmetaToolContent(
                     "libavb" to "${currentInfo.libavbVersionMajor}.${currentInfo.libavbVersionMinor}",
                     "算法" to currentInfo.algorithmType.toString(),
                     "Rollback" to currentInfo.rollbackIndex.toString(),
-                    "Flags" to "0x%08X (%d)".format(currentInfo.flags, currentInfo.flags),
+                    "Flags" to "0x%08X (%d)".format(currentInfo.flags.toLong(), currentInfo.flags.toLong()),
                     "Release" to currentInfo.releaseString.ifBlank { "--" },
                 )
                 rows.forEachIndexed { idx, (k, v) ->
@@ -1133,19 +1206,23 @@ private fun VbmetaToolContent(
                     text = if (patching) "修补中..." else "写入标志",
                     icon = KitchenIcons.Shield,
                     style = ButtonStyle.PRIMARY,
-                    enabled = pickedUri != null && outputFileName.isNotBlank() && !patching,
+                    enabled = inspectedUri != null && inspectedUri == pickedUri && !loading && !patching && outputFileName.isNotBlank(),
                     modifier = Modifier.weight(1f),
                     onClick = {
-                        val uri = pickedUri ?: return@KitchenButton
+                        val uri = inspectedUri?.takeIf { it == pickedUri && info != null && !loading } ?: return@KitchenButton
+                        val generation = inspectGeneration
+                        val flags = selectedFlags
+                        val output = outputFileName.trim()
                         patching = true
                         error = null
                         scope.launch {
-                            actions.patchVbmetaUriToOutput(uri, selectedFlags, outputFileName.trim())
+                            val response = actions.patchVbmetaUriToOutput(uri, flags, output)
+                            if (pickedUri != uri || inspectGeneration != generation) return@launch
+                            response
                                 .onSuccess { (updatedInfo, absPath) ->
-                                    info = updatedInfo
                                     patchedFilePath = absPath
                                     patching = false
-                                    actions.emitToast("已写入 Flags 0x%08X".format(updatedInfo.flags))
+                                    actions.emitToast("已写入 Flags 0x%08X".format(updatedInfo.flags.toLong()))
                                 }
                                 .onFailure { err ->
                                     error = err.message ?: "修补失败"
@@ -1326,7 +1403,7 @@ private fun SelinuxToolContent(
 @Composable
 private fun MpkInspectToolContent(
     actions: KitchenActions,
-    onPickSingleFile: (onPicked: (Uri) -> Unit) -> Unit,
+    picker: ToolPicker,
     onCopyText: (String) -> Unit,
 ) {
     val c = LocalKitchenColors.current
@@ -1334,7 +1411,24 @@ private fun MpkInspectToolContent(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<MpkInspectResultDto?>(null) }
-    var pickedName by remember { mutableStateOf<String?>(null) }
+    var targetUri by remember { mutableStateOf<Uri?>(null) }
+    var inspectGeneration by remember { mutableLongStateOf(0L) }
+
+    picker.OnResult(KitchenToolKind.MPK) { _, uris ->
+        val uri = uris.first()
+        val generation = ++inspectGeneration
+        targetUri = uri
+        result = null
+        loading = true
+        error = null
+        scope.launch {
+            val response = actions.inspectMpkUri(uri)
+            if (targetUri != uri || inspectGeneration != generation) return@launch
+            loading = false
+            response.onSuccess { result = it }
+                .onFailure { error = it.message ?: "解析失败" }
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         KitchenButton(
@@ -1343,24 +1437,7 @@ private fun MpkInspectToolContent(
             style = ButtonStyle.PRIMARY,
             enabled = !loading,
             modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                onPickSingleFile { uri ->
-                    pickedName = uriDisplayLabel(uri)
-                    loading = true
-                    error = null
-                    scope.launch {
-                        actions.inspectMpkUri(uri)
-                            .onSuccess { res ->
-                                result = res
-                                loading = false
-                            }
-                            .onFailure { err ->
-                                error = err.message ?: "解析失败"
-                                loading = false
-                            }
-                    }
-                }
-            },
+            onClick = { picker.launch(ToolPickRequest(KitchenToolKind.MPK)) },
         )
 
         if (!error.isNullOrBlank()) {
@@ -1375,7 +1452,7 @@ private fun MpkInspectToolContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = pickedName.orEmpty(),
+                    text = targetUri?.let(::uriDisplayLabel).orEmpty(),
                     color = c.text,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -1413,7 +1490,8 @@ private fun MpkInspectToolContent(
                                 fontFamily = FontFamily.Monospace,
                             )
                             Text(
-                                text = "${entry.compress}  0x${entry.offset.toString(16).uppercase()}  ${formatBytes(entry.size)}",
+                                text = "${entry.compress}  0x${entry.offset.toString(16).uppercase()}  ${formatBytes(entry.size)}" +
+                                    (entry.compressedBytes?.let { "  压缩后 ${formatBytes(it)}" } ?: ""),
                                 color = c.textMuted,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,

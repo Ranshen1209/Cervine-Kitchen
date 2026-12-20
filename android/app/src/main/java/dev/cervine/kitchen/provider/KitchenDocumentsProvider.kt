@@ -12,6 +12,7 @@ import android.webkit.MimeTypeMap
 import dev.cervine.kitchen.R
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.file.Files
 import java.util.Locale
 
 /**
@@ -155,7 +156,7 @@ class KitchenDocumentsProvider : DocumentsProvider() {
         if (target == source) {
             return KitchenDocumentPathGuard.docIdForFile(rootDir, source)
         }
-        if (target.exists()) {
+        if (target.exists() || Files.isSymbolicLink(target.toPath())) {
             throw FileNotFoundException("Target document already exists: ${target.name}")
         }
         if (!source.renameTo(target)) {
@@ -172,7 +173,7 @@ class KitchenDocumentsProvider : DocumentsProvider() {
     private fun includeFile(cursor: MatrixCursor, documentId: String, file: File) {
         val isDir = file.isDirectory
         val isRoot = KitchenDocumentPathGuard.isRoot(documentId)
-        val displayName = if (isRoot) WORKSPACE_SUMMARY else file.name
+        val displayName = if (isRoot) WORKSPACE_SUMMARY else documentId.removePrefix(KitchenDocumentPathGuard.ROOT_DOC_ID).substringAfterLast('/')
         val mimeType = if (isDir) Document.MIME_TYPE_DIR else resolveMimeType(file)
         val flags = if (isDir) {
             var dirFlags = Document.FLAG_DIR_SUPPORTS_CREATE

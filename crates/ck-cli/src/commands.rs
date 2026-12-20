@@ -191,7 +191,10 @@ fn resolve_decompress_algo(src: &Path, arg: DecompressAlgoArg) -> CkResult<Compr
         DecompressAlgoArg::Lz4 => Ok(CompressionAlgo::Lz4Frame),
         DecompressAlgoArg::Lz4Legacy => Ok(CompressionAlgo::Lz4Legacy),
         DecompressAlgoArg::Auto => {
-            let fmt = detect_file_format(src)?;
+            let fmt = ck_common::detect_format_with_name(
+                src,
+                src.file_name().and_then(|name| name.to_str()),
+            )?;
             match fmt {
                 ImageFormat::Brotli => Ok(CompressionAlgo::Brotli),
                 ImageFormat::Zstd => Ok(CompressionAlgo::Zstd),
@@ -1090,7 +1093,7 @@ fn cmd_sdat(action: SdatCmd, as_json: bool, sink: &dyn ProgressSink) -> CkResult
             src_img,
             out_dir,
             name,
-            version,
+            dat_version: version,
             brotli_quality,
             no_brotli,
         } => {
@@ -2068,17 +2071,10 @@ fn cmd_mcp(work_root: Option<PathBuf>) -> CkResult<()> {
 
         let response = match serde_json::from_str::<Value>(trimmed) {
             Ok(body) => {
-                // Per JSON-RPC 2.0 / MCP stdio spec, notifications without an `id` expect no reply.
-                let is_notification = body.get("id").is_none()
-                    && body
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m.starts_with("notifications/"));
-                if is_notification {
-                    let _ = engine.handle_mcp(&body);
+                let Some(response) = engine.handle_request_optional(&body) else {
                     continue;
-                }
-                engine.handle_mcp(&body)
+                };
+                response
             }
             Err(err) => json!({
                 "jsonrpc": "2.0",

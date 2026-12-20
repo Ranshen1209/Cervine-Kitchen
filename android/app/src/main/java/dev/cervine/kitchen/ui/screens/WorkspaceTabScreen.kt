@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -104,16 +105,16 @@ fun WorkspaceTabScreen(
         lastDeleteProject = deleteProjectTarget
     }
 
-    var deletePartitionTarget by remember { mutableStateOf<PartitionEntryDto?>(null) }
-    var lastDeletePartition by remember { mutableStateOf<PartitionEntryDto?>(null) }
+    var deletePartitionTarget by remember(state.activeProject) { mutableStateOf<PartitionEntryDto?>(null) }
+    var lastDeletePartition by remember(state.activeProject) { mutableStateOf<PartitionEntryDto?>(null) }
     if (deletePartitionTarget != null) {
         lastDeletePartition = deletePartitionTarget
     }
 
-    var detailPartition by remember { mutableStateOf<PartitionEntryDto?>(null) }
-    var browserOpen by remember { mutableStateOf(false) }
+    var detailPartition by remember(state.activeProject) { mutableStateOf<PartitionEntryDto?>(null) }
+    var browserOpen by remember(state.activeProject) { mutableStateOf(false) }
     var browserInitialPath by remember { mutableStateOf("") }
-    var apkManagerOpen by remember { mutableStateOf(false) }
+    var apkManagerOpen by remember(state.activeProject) { mutableStateOf(false) }
 
     val taskBusy = state.activeTask.running
     val imageCount = remember(state.partitions) { state.partitions.count { !it.isUnpackedDir } }
@@ -312,7 +313,7 @@ fun WorkspaceTabScreen(
             } else {
                 items(
                     items = filteredPartitions,
-                    key = { "${it.kind}:${it.name}:${it.fileName}" },
+                    key = { entry -> "${entry.inOutput}:${entry.kind}:${entry.fileName}" },
                 ) { part ->
                     PartitionRowCard(
                         partition = part,
@@ -399,7 +400,7 @@ fun WorkspaceTabScreen(
         show = deletePartitionTarget != null,
         title = "删除分区",
         message = activeDeletePartition?.let { part ->
-            "删除“${part.name}”（${formatBytes(part.sizeBytes)}）？不可恢复。"
+            "删除“${if (part.inOutput) "output/" else ""}${part.fileName}”（${formatBytes(part.sizeBytes)}）？不可恢复。"
         }.orEmpty(),
         confirmText = "删除",
         danger = true,
@@ -407,10 +408,10 @@ fun WorkspaceTabScreen(
             val target = deletePartitionTarget ?: lastDeletePartition
             deletePartitionTarget = null
             if (target != null) {
-                if (detailPartition?.name == target.name) {
+                if (detailPartition == target) {
                     detailPartition = null
                 }
-                actions.deletePartition(target.name)
+                state.activeProject?.let { actions.deletePartitionEntry(it, target.fileName, target.inOutput) }
             }
         },
         onDismiss = { deletePartitionTarget = null },
@@ -435,23 +436,22 @@ fun WorkspaceTabScreen(
         onDismiss = { detailPartition = null },
     )
 
-    // Offline Workspace File Browser & Text Editor Bottom Sheet
-    WorkspaceFileBrowserSheet(
-        show = browserOpen,
-        initialRelPath = browserInitialPath,
-        activeProject = state.activeProject,
-        actions = actions,
-        onCopyText = onCopyText,
-        onDismiss = { browserOpen = false },
-    )
-
-    // APK Debloater & Backup Bottom Sheet
-    ApkManagerSheet(
-        show = apkManagerOpen,
-        state = state,
-        actions = actions,
-        onDismiss = { apkManagerOpen = false },
-    )
+    key(state.activeProject) {
+        WorkspaceFileBrowserSheet(
+            show = browserOpen,
+            initialRelPath = browserInitialPath,
+            activeProject = state.activeProject,
+            actions = actions,
+            onCopyText = onCopyText,
+            onDismiss = { browserOpen = false },
+        )
+        ApkManagerSheet(
+            show = apkManagerOpen,
+            state = state,
+            actions = actions,
+            onDismiss = { apkManagerOpen = false },
+        )
+    }
 }
 
 @Composable

@@ -105,7 +105,7 @@ fun LogDrawerSheet(
                     detail = activeTask.message,
                     progress = activeTask.progressPct?.let { it / 100f },
                     stageLabel = if (activeTask.canceling) "取消中" else activeTask.stage,
-                    onCancel = if (activeTask.canceling) null else onCancelTask,
+                    onCancel = if (activeTask.canceling || activeTask.finishing) null else onCancelTask,
                 )
             } else if (!activeTask.lastError.isNullOrBlank()) {
                 KitchenInsetPanel(

@@ -215,7 +215,7 @@ object KitchenWidgetUpdater {
         val repo = CervineKitchenApp.from(context).repository
         val st = repo.uiState.value
         val task = st.activeTask
-        val running = task.running
+        val running = task.running && !task.finishing
         val wt = resolveWidgetTheme(context)
         val dm = wt.darkMode
         val p = wt.palette
@@ -287,7 +287,7 @@ object KitchenWidgetUpdater {
         rv.setOnClickPendingIntent(
             R.id.w_quick_tools,
             if (running) {
-                broadcastPi(context, KitchenActionReceiver.ACTION_CANCEL_TASK, requestCode = 5103)
+                KitchenActionReceiver.cancelPendingIntent(context, task.taskId)
             } else {
                 openTabPi(context, tabIndex = KitchenTab.TOOLS.ordinal, requestCode = 5104)
             },
@@ -301,7 +301,7 @@ object KitchenWidgetUpdater {
         val repo = CervineKitchenApp.from(context).repository
         val st = repo.uiState.value
         val task = st.activeTask
-        val running = task.running
+        val running = task.running && !task.finishing
         val snap = KitchenPrefs(context).loadWidgetSnapshot()
 
         val useLive = st.initialized
@@ -504,7 +504,7 @@ object KitchenWidgetUpdater {
         rv.setOnClickPendingIntent(
             R.id.w_act_pack,
             if (running) {
-                broadcastPi(context, KitchenActionReceiver.ACTION_CANCEL_TASK, requestCode = 5212)
+                KitchenActionReceiver.cancelPendingIntent(context, task.taskId)
             } else {
                 openTabPi(context, tabIndex = KitchenTab.PACKAGING.ordinal, requestCode = 5213)
             },

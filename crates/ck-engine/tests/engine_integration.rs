@@ -406,6 +406,20 @@ fn hybrid_rom_zip_import_and_apk_backup_restore() {
             .unwrap();
         assert!(script.contains("songyuan"));
         assert!(script.contains("zstd -dc"));
+        assert!(script.contains(r#"[ -f "$STATUS/unzip" ]"#));
+        assert!(script.contains(r#"[ -f "$STATUS/zstd" ]"#));
+        assert!(script.contains("stream wc -c"));
+        for name in ["flash_all.sh", "flash_all.bat"] {
+            let mut code = String::new();
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_string(&mut code)
+                .unwrap();
+            assert!(code.contains("fastboot flash boot"));
+            assert!(code.contains("fastboot flash system"));
+            assert!(code.contains("zstd -dc \"images/system.img.zst\""));
+        }
     }
 
     // Test nested ZIP import
@@ -1030,8 +1044,8 @@ fn extract_zip_safe_byte_weighted_progress_and_mid_copy_cancellation() {
     // 2. Mid-copy cancellation aborts and cleans up the partial file
     engine.create_project("cancel_lab").unwrap();
     let cancel_work = tmp.path().join("work/cancel_lab");
-    // Cancel after 7 checks (past tiny.bin and midway through big.img's 256 KiB chunks)
-    let cancel_sink = RecordingCancelSink::new(Some(8));
+    // Cancel during big.img after the first entry has been committed.
+    let cancel_sink = RecordingCancelSink::new(Some(12));
     let err = engine
         .import_source_sync(
             "cancel_lab",
@@ -1051,6 +1065,28 @@ fn extract_zip_safe_byte_weighted_progress_and_mid_copy_cancellation() {
         !cancel_work.join("big.img").exists(),
         "partial output file big.img must be cleaned up on cancel"
     );
+    let big_img = cancel_work.join("big.img");
+    fs::write(&big_img, b"previous").unwrap();
+    for (src, limit) in [
+        (&zip_src, 12),
+        (&tmp.path().join("work/stream_lab/big.img"), 5),
+    ] {
+        let req = ImportRequest {
+            source_path: src.display().to_string(),
+            source_name: None,
+            auto_unpack: Some(false),
+        };
+        let err = engine
+            .import_source_sync("cancel_lab", &req, &RecordingCancelSink::new(Some(limit)))
+            .unwrap_err();
+        assert!(matches!(err, CkError::Canceled));
+        assert_eq!(fs::read(&big_img).unwrap(), b"previous");
+        assert!(fs::read_dir(&cancel_work).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp")));
+    }
 }
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -1393,4 +1429,569 @@ fn import_source_uses_source_name_hint_for_extensionless_fd_path() {
     assert!(!imported.is_empty());
     assert!(work_dir.join("boot.img").is_file());
     assert!(!work_dir.join("74").exists());
+}
+
+fn project_fixture(split: bool) -> (tempfile::TempDir, KitchenEngine, std::path::PathBuf) {
+    let tmp = tempdir().unwrap();
+    let mut settings = KitchenSettings::with_work_root(tmp.path());
+    settings.project_structure = if split {
+        ProjectStructure::Split
+    } else {
+        ProjectStructure::Single
+    };
+    let engine = KitchenEngine::new(settings, None);
+    engine.create_project("lab").unwrap();
+    let work = tmp.path().join("lab");
+    (tmp, engine, work)
+}
+
+#[test]
+fn exact_entries_are_location_aware_and_leave_sidecars_intact() {
+    let (_tmp, engine, work) = project_fixture(true);
+    let out = work.join("output");
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(work.join("system")).unwrap();
+    fs::write(work.join("system/a"), b"dir").unwrap();
+    fs::write(work.join("system.img"), b"input").unwrap();
+    fs::write(out.join("system.img"), b"output").unwrap();
+    let sidecar = work.join("config/system_fs_config");
+    fs::write(&sidecar, b"keep").unwrap();
+    assert_eq!(
+        engine
+            .inspect_partition_details("lab", "system.img")
+            .unwrap()
+            .size_bytes,
+        5
+    );
+    assert_eq!(
+        engine
+            .inspect_partition_entry_details("lab", "system.img", Some(true))
+            .unwrap()
+            .size_bytes,
+        6
+    );
+    assert!(engine
+        .delete_partition_entry("lab", "../system.img", None)
+        .is_err());
+    assert!(engine
+        .delete_partition_entry("lab", "config", None)
+        .is_err());
+    engine
+        .delete_partition_entry("lab", "system.img", Some(true))
+        .unwrap();
+    assert!(!out.join("system.img").exists());
+    assert!(engine
+        .inspect_partition_entry_details("lab", "system.img", Some(true))
+        .is_err());
+    let hint = engine
+        .inspect_file_full_with_name(&work.join("system.img"), Some("vendor.new.dat.br"), true)
+        .unwrap();
+    assert_eq!(
+        (hint.file_name.as_str(), hint.format.as_str()),
+        ("vendor.new.dat.br", "brotli")
+    );
+    assert_eq!(hint.sha256.unwrap().len(), 64);
+    engine.delete_partition("lab", "system.img").unwrap();
+    assert!(!work.join("system.img").exists());
+    assert!(work.join("system/a").exists() && sidecar.exists());
+    engine.delete_partition("lab", "system").unwrap();
+    assert!(!work.join("system").exists() && !sidecar.exists());
+}
+
+#[test]
+fn apk_backup_and_restore_conflicts_keep_both_versions() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let rel = "system/app/example.apk";
+    let apk = work.join(rel);
+    fs::create_dir_all(apk.parent().unwrap()).unwrap();
+    fs::write(&apk, b"old").unwrap();
+    engine.remove_apks("lab", &[rel.into()], true).unwrap();
+    fs::write(&apk, b"new").unwrap();
+    assert!(engine
+        .remove_apks("lab", &[rel.into()], true)
+        .unwrap_err()
+        .to_string()
+        .contains("example.apk"));
+    assert!(engine
+        .restore_apks("lab", None)
+        .unwrap_err()
+        .to_string()
+        .contains("example.apk"));
+    assert_eq!(fs::read(&apk).unwrap(), b"new");
+    assert_eq!(
+        fs::read(work.join(".apk-backup").join(rel)).unwrap(),
+        b"old"
+    );
+}
+
+#[test]
+fn strict_rpc_envelopes_notifications_and_tool_arguments() {
+    let (_tmp, engine, _) = project_fixture(false);
+    for body in [
+        json!({"method":"ping"}),
+        json!({"jsonrpc":"1.0","method":"ping","id":1}),
+        json!({"jsonrpc":"2.0","id":false,"method":"ping"}),
+        json!({}),
+    ] {
+        assert_eq!(
+            engine.handle_request_optional(&body).unwrap()["error"]["code"],
+            -32600
+        );
+    }
+    for method in ["ping", "notifications/initialized", "unknown", "tools/call"] {
+        assert!(engine
+            .handle_request_optional(&json!({"jsonrpc":"2.0","method":method}))
+            .is_none());
+    }
+    assert!(engine
+        .handle_request_optional(&json!({"jsonrpc":"2.0","method":"ping","id":null}))
+        .is_some());
+    for args in [json!([]), json!(false), json!("string"), json!(1)] {
+        let result = engine.handle_mcp(&json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"list_projects","arguments":args}}));
+        assert_eq!(result["error"]["code"], -32602);
+    }
+    let result = engine.handle_mcp(
+        &json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"missing"}}),
+    );
+    assert_eq!(result["error"]["code"], -32602);
+    let result = engine.handle_mcp(&json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"list_projects","arguments":null}}));
+    assert_eq!(result["result"]["isError"], false);
+}
+
+#[test]
+fn sdat_conversion_preserves_new_companions_and_decodes_outer_layers() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let sink = NoopSink::new();
+    let mut data = vec![0u8; 12288];
+    data[4096..8192].fill(0x69);
+    let raw = work.join("vendor.img");
+    fs::write(&raw, &data).unwrap();
+    let convert = |src: &str, dst: &str| {
+        engine
+            .convert_images_sync(
+                "lab",
+                &ConvertRequest {
+                    files: vec![src.into()],
+                    dst_format: dst.into(),
+                    delete_source: true,
+                    ..Default::default()
+                },
+                &sink,
+            )
+            .unwrap();
+    };
+    for (src, dst) in [
+        ("vendor.img", "dat"),
+        ("vendor.new.dat", "br"),
+        ("vendor.new.dat.br", "dat"),
+    ] {
+        convert(src, dst);
+        assert!(!work.join(src).exists());
+        assert!(work.join("vendor.transfer.list").is_file());
+        assert!(work.join("vendor.patch.dat").is_file());
+    }
+    for (suffix, algo) in [
+        ("zst", ck_common::CompressionAlgo::Zstd),
+        ("xz", ck_common::CompressionAlgo::Xz),
+    ] {
+        let name = format!("vendor.new.dat.{suffix}");
+        let packed = work.join(&name);
+        ck_common::compress_file(algo, &work.join("vendor.new.dat"), &packed, 3, &sink).unwrap();
+        engine
+            .unpack_partitions_sync(
+                "lab",
+                &UnpackRequest {
+                    partitions: vec![name.clone()],
+                    ..Default::default()
+                },
+                &sink,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&raw).unwrap(), data);
+        fs::remove_file(&raw).unwrap();
+        engine
+            .convert_images_sync(
+                "lab",
+                &ConvertRequest {
+                    files: vec![name],
+                    ..Default::default()
+                },
+                &sink,
+            )
+            .unwrap();
+        assert_eq!(fs::read(&raw).unwrap(), data);
+    }
+}
+
+#[test]
+fn split_inputs_and_container_selection_preserve_sources_on_no_match() {
+    let (_tmp, engine, work) = project_fixture(true);
+    let out = work.join("output");
+    fs::create_dir_all(&out).unwrap();
+    let sink = NoopSink::new();
+    let data = vec![0x62; 8192];
+    fs::write(work.join("system.img"), &data).unwrap();
+    fs::write(out.join("system.img"), vec![0x78; 4096]).unwrap();
+    engine
+        .pack_super_sync(
+            "lab",
+            &PackSuperRequest {
+                partitions: vec!["work/system.img".into()],
+                slot_mode: "a_only".into(),
+                ..Default::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    fs::write(work.join("super.img"), b"wrong location").unwrap();
+    let unpack = |spec: &str, delete_source| {
+        engine.unpack_partitions_sync(
+            "lab",
+            &UnpackRequest {
+                partitions: vec![spec.into()],
+                source_kind: Some("super".into()),
+                delete_source,
+            },
+            &sink,
+        )
+    };
+    assert!(matches!(
+        unpack("out/missing", true),
+        Err(CkError::NotFound(_))
+    ));
+    assert!(out.join("super.img").is_file());
+    assert_eq!(unpack("out/super.img", true).unwrap().len(), 1);
+    assert_eq!(fs::read(work.join("system.img")).unwrap(), data);
+    assert!(!out.join("super.img").exists());
+    engine
+        .convert_images_sync(
+            "lab",
+            &ConvertRequest {
+                files: vec!["work/system.img".into()],
+                dst_format: "sparse".into(),
+                ..Default::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(
+        detect_file_format(&out.join("system.img")).unwrap(),
+        ImageFormat::Sparse
+    );
+    fs::write(work.join("system.img"), b"wrong location").unwrap();
+    engine
+        .unpack_partitions_sync(
+            "lab",
+            &UnpackRequest {
+                partitions: vec!["out/system.img".into()],
+                delete_source: true,
+                ..Default::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(fs::read(work.join("system.img")).unwrap(), data);
+    assert!(!out.join("system.img").exists());
+    assert!(engine
+        .convert_images_sync(
+            "lab",
+            &ConvertRequest {
+                files: vec!["out/../system.img".into()],
+                ..Default::default()
+            },
+            &sink
+        )
+        .is_err());
+}
+
+#[test]
+fn update_app_and_payload_container_names_are_not_inner_filters() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let mut app = vec![0u8; 98];
+    app[..4].copy_from_slice(&[0x55, 0xaa, 0x5a, 0xa5]);
+    app[4..8].copy_from_slice(&98u32.to_le_bytes());
+    app[24..28].copy_from_slice(&4u32.to_le_bytes());
+    app[60..64].copy_from_slice(b"BOOT");
+    app.extend_from_slice(b"data");
+    for (kind, file, bytes) in [
+        ("update_app", "UPDATE.APP", app),
+        (
+            "payload",
+            "payload.bin",
+            build_minimal_payload_bin(&[("system", 4096)]),
+        ),
+    ] {
+        let path = work.join(file);
+        fs::write(&path, &bytes).unwrap();
+        let run = |spec: &str| {
+            engine.unpack_partitions_sync(
+                "lab",
+                &UnpackRequest {
+                    source_kind: Some(kind.into()),
+                    partitions: vec![spec.into()],
+                    delete_source: true,
+                },
+                &NoopSink::new(),
+            )
+        };
+        assert!(matches!(run("missing"), Err(CkError::NotFound(_))));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(run(file).unwrap().len(), 1);
+        assert!(!path.exists());
+    }
+}
+
+fn zip_bytes(zip: &mut ZipArchive<File>, name: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
+    data
+}
+
+#[test]
+fn sparse_hybrid_uses_raw_bytes_and_unwrap_never_deletes_its_result() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let sink = NoopSink::new();
+    let bytes = [0x6b; 8192];
+    let image = work.join("odm.img");
+    fs::write(&image, bytes).unwrap();
+    engine
+        .convert_images_sync(
+            "lab",
+            &ConvertRequest {
+                files: vec!["odm.img".into()],
+                dst_format: "sparse".into(),
+                ..Default::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    for threshold in [0, 1] {
+        let zip = engine
+            .pack_rom_zip_sync(
+                "lab",
+                &PackZipRequest {
+                    hybrid_mode: true,
+                    zstd_threshold_mb: Some(threshold),
+                    ..Default::default()
+                },
+                &sink,
+            )
+            .unwrap();
+        let mut zip = ZipArchive::new(File::open(zip).unwrap()).unwrap();
+        let raw = if threshold == 0 {
+            zstd::decode_all(&zip_bytes(&mut zip, "images/odm.img.zst")[..]).unwrap()
+        } else {
+            zip_bytes(&mut zip, "images/odm.img")
+        };
+        assert_eq!(raw, bytes);
+        let script = String::from_utf8(zip_bytes(
+            &mut zip,
+            "META-INF/com/google/android/update-binary",
+        ))
+        .unwrap();
+        assert!(script.contains(" 8192\n"));
+    }
+    assert_eq!(detect_file_format(&image).unwrap(), ImageFormat::Sparse);
+    engine
+        .unpack_partitions_sync(
+            "lab",
+            &UnpackRequest {
+                partitions: vec!["odm.img".into()],
+                delete_source: true,
+                ..Default::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(fs::read(image).unwrap(), bytes);
+}
+
+#[test]
+fn zip_error_and_late_cancellation_preserve_destination_and_remove_staging_files() {
+    let (tmp, engine, work) = project_fixture(false);
+    let dst = tmp.path().join("rom.zip");
+    fs::write(&dst, b"previous").unwrap();
+    fs::write(work.join("vendor.new.dat.br"), b"data").unwrap();
+    let req = PackZipRequest {
+        output_path: Some(dst.display().to_string()),
+        hybrid_mode: true,
+        zstd_threshold_mb: Some(0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.pack_rom_zip_sync("lab", &req, &NoopSink::new()),
+        Err(CkError::NotFound(_))
+    ));
+    assert_eq!(fs::read(&dst).unwrap(), b"previous");
+    fs::write(work.join("boot.img"), vec![0x20; 1024 * 1024]).unwrap();
+    let probe = RecordingCancelSink::new(None);
+    engine.pack_rom_zip_sync("lab", &req, &probe).unwrap();
+    let checks = probe.checks.load(Ordering::SeqCst);
+    fs::write(&dst, b"previous").unwrap();
+    for limit in [checks - 5, checks] {
+        let sink = RecordingCancelSink::new(Some(limit));
+        assert!(matches!(
+            engine.pack_rom_zip_sync("lab", &req, &sink),
+            Err(CkError::Canceled)
+        ));
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        assert!(fs::read_dir(&work).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp")));
+    }
+    let bad_device = PackZipRequest {
+        device_code: Some("bad$(id)".into()),
+        ..req
+    };
+    assert!(engine
+        .pack_rom_zip_sync("lab", &bad_device, &NoopSink::new())
+        .is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"previous");
+}
+
+#[test]
+fn normal_zip_generates_recovery_metadata_and_preserves_custom_installer() {
+    let (tmp, engine, work) = project_fixture(true);
+    let sink = NoopSink::new();
+    let out = work.join("output");
+    fs::create_dir_all(&out).unwrap();
+    let src = tmp.path().join("vendor.img");
+    let bytes = [0x42; 4096];
+    fs::write(&src, bytes).unwrap();
+    ck_ota::img_to_sdat_br(&src, &out, "vendor", 4, 3, &sink).unwrap();
+    fs::write(out.join("boot.img"), b"raw boot").unwrap();
+    let pack = || {
+        let zip = engine
+            .pack_rom_zip_sync("lab", &PackZipRequest::default(), &sink)
+            .unwrap();
+        ZipArchive::new(File::open(zip).unwrap()).unwrap()
+    };
+    let binary = "META-INF/com/google/android/update-binary";
+    let script = "META-INF/com/google/android/updater-script";
+    let metadata = "META-INF/com/android/metadata";
+    {
+        let mut zip = pack();
+        assert_eq!(zip_bytes(&mut zip, "boot.img"), b"raw boot");
+        assert_eq!(zip_bytes(&mut zip, "images/vendor.raw.img"), bytes);
+        assert_eq!(
+            zip_bytes(&mut zip, "vendor.new.dat.br"),
+            fs::read(out.join("vendor.new.dat.br")).unwrap()
+        );
+        assert!(zip.by_name("vendor.transfer.list").is_ok());
+        let edify = String::from_utf8(zip_bytes(&mut zip, script)).unwrap();
+        assert!(edify.contains("package_extract_file(\"boot.img\""));
+        assert!(edify.contains("images/vendor.raw.img"));
+        assert!(zip_bytes(&mut zip, binary).starts_with(b"#!/sbin/sh"));
+        assert_eq!(zip_bytes(&mut zip, metadata), b"ota-type=BLOCK\n");
+    }
+    let custom = [
+        (binary, "installer"),
+        (script, "custom edify"),
+        (metadata, "custom metadata"),
+        ("META-INF/config.json", "{}"),
+    ];
+    for (name, contents) in custom {
+        let path = work.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let mut zip = pack();
+    for (name, contents) in custom {
+        assert_eq!(zip_bytes(&mut zip, name), contents.as_bytes());
+    }
+}
+
+#[test]
+fn builtin_resize_packs_edits_and_preserves_metadata_before_later_failure() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let sink = NoopSink::new();
+    let dir = work.join("system");
+    let img = work.join("system.img");
+    let config = work.join("config");
+    let req = PackRequest {
+        partitions: vec!["system".into()],
+        target_fs: Some("ext4".into()),
+        ext4_packer: "builtin_resize".into(),
+        ext4_keep_origin_size: true,
+        remove_source_dir: true,
+        ..Default::default()
+    };
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&img, b"stale").unwrap();
+    fs::write(dir.join("edited"), b"new contents").unwrap();
+    let mut info = ck_engine::PartsInfoMap::new();
+    info.insert(
+        "system".into(),
+        ck_engine::PartRecord {
+            fs_type: Some("ext4".into()),
+            origin_size: Some(8 * 1024 * 1024),
+            ..Default::default()
+        },
+    );
+    ck_engine::save_parts_info(&config, &info).unwrap();
+    engine.pack_partitions_sync("lab", &req, &sink).unwrap();
+    assert_eq!(img.metadata().unwrap().len(), 8 * 1024 * 1024);
+    assert!(!dir.exists());
+    fs::remove_file(config.join("parts_info.json")).unwrap();
+    fs::write(work.join("bad.img"), b"unknown").unwrap();
+    let unpack = UnpackRequest {
+        partitions: vec!["system.img".into(), "bad.img".into()],
+        ..Default::default()
+    };
+    assert!(engine
+        .unpack_partitions_sync("lab", &unpack, &sink)
+        .is_err());
+    assert_eq!(
+        ck_engine::load_parts_info(&config)["system"]
+            .fs_type
+            .as_deref(),
+        Some("ext4")
+    );
+    assert_eq!(fs::read(dir.join("edited")).unwrap(), b"new contents");
+    fs::write(dir.join("edited"), vec![9; 9 * 1024 * 1024]).unwrap();
+    engine.pack_partitions_sync("lab", &req, &sink).unwrap();
+    assert!(img.metadata().unwrap().len() > 9 * 1024 * 1024);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn unavailable_or_failed_f2fs_tools_preserve_image_and_directory() {
+    let (_tmp, engine, work) = project_fixture(false);
+    let dir = work.join("product");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("edited"), b"edits").unwrap();
+    let img = work.join("product.img");
+    fs::write(&img, b"old image").unwrap();
+    let tools = work.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let manager = ck_oem::ToolchainManager::new(Some(tools.clone()));
+    for tool in ["mkfs.f2fs", "sload.f2fs"] {
+        // Invalid executables force failure even on hosts with real system tools.
+        for suffix in ["", ".exe"] {
+            fs::write(tools.join(format!("{tool}{suffix}")), b"unusable").unwrap();
+        }
+        let result = ck_engine::pipeline::pack_partitions(
+            &engine.settings(),
+            &manager,
+            "lab",
+            &PackRequest {
+                partitions: vec!["product".into()],
+                target_fs: Some("f2fs".into()),
+                remove_source_dir: true,
+                ..Default::default()
+            },
+            &NoopSink::new(),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&img).unwrap(), b"old image");
+        assert_eq!(fs::read(dir.join("edited")).unwrap(), b"edits");
+        assert!(fs::read_dir(&work).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp")));
+    }
 }

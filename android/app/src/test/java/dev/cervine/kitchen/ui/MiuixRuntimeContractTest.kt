@@ -5,6 +5,10 @@ import androidx.activity.ComponentDialog
 import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import dev.cervine.kitchen.MainActivity
+import dev.cervine.kitchen.ui.screens.KitchenToolKind
+import dev.cervine.kitchen.ui.screens.ToolPickRequest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import dev.cervine.kitchen.ui.theme.CervineDarkMode
 import dev.cervine.kitchen.widget.KitchenWidgetUpdater
 import org.junit.Assert.assertEquals
@@ -226,6 +230,30 @@ class MiuixRuntimeContractTest {
     }
 
     @Test
+    fun pendingToolRequestsRestoreEveryParameter() {
+        for (tool in KitchenToolKind.entries) {
+            val request = ToolPickRequest(tool, false, "remove_forceencrypt", 8192L, 1, "custom.img")
+            assertEquals(request, Json.decodeFromString<ToolPickRequest>(Json.encodeToString(request)))
+        }
+    }
+
+    @Test
+    fun workspacePartitionKeyIncludesLocationKindAndExactFileName() {
+        val workspace = File(resolveAppMainDir("java"), "dev/cervine/kitchen/ui/screens/WorkspaceTabScreen.kt")
+        val key = """key = { entry -> "${'$'}{entry.inOutput}:${'$'}{entry.kind}:${'$'}{entry.fileName}" }"""
+        assertTrue(workspace.readText().contains(key))
+    }
+
+    @Test
+    fun notificationPermissionAndDebugShortcutTargetsAreDeclared() {
+        val main = resolveAppMainDir("res").parentFile!!
+        val manifest = File(main, "AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("""<uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS""""))
+        val shortcuts = File(main.parentFile, "debug/res/xml/shortcuts.xml").readText()
+        assertEquals(2, shortcuts.split("""android:targetPackage="dev.cervine.kitchen.debug"""").size - 1)
+    }
+
+    @Test
     fun quickSettingsTilesAreDeclaredWithPermission() {
         val manifest = File(resolveAppMainDir("res").parentFile, "AndroidManifest.xml").readText(Charsets.UTF_8)
         for (service in listOf(".tile.QuickImportTileService", ".tile.QuickToolsTileService")) {
@@ -234,6 +262,10 @@ class MiuixRuntimeContractTest {
             ).find(manifest)
             assertNotNull("Missing Quick Settings tile service $service in AndroidManifest.xml", blockMatch)
             val block = blockMatch!!.value
+            assertTrue(
+                "$service must declare an active tile",
+                Regex("""android:name="android.service.quicksettings.ACTIVE_TILE"\s+android:value="true"""").containsMatchIn(block),
+            )
             assertTrue(
                 "$service must declare android.permission.BIND_QUICK_SETTINGS_TILE",
                 block.contains("""android:permission="android.permission.BIND_QUICK_SETTINGS_TILE""""),

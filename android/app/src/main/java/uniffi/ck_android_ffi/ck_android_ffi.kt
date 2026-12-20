@@ -832,6 +832,12 @@ internal open class UniffiVTableCallbackInterfaceFfiProgressCallback(
 
 
 
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -863,6 +869,8 @@ fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_create_project_json(
 ): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_partition(
 ): Short
+fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_partition_entry(
+): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_project(
 ): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_workspace_entry(
@@ -881,9 +889,13 @@ fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_import_source(
 ): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_file_json(
 ): Short
+fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_file_with_name_json(
+): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_mpk_json(
 ): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_partition_details_json(
+): Short
+fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_partition_entry_details_json(
 ): Short
 fun uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_vbmeta_json(
 ): Short
@@ -1015,6 +1027,8 @@ fun uniffi_ck_android_ffi_fn_method_kitchenbridge_create_project_json(`ptr`: Poi
 ): RustBuffer.ByValue
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_delete_partition(`ptr`: Pointer,`project`: RustBuffer.ByValue,`partName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_ck_android_ffi_fn_method_kitchenbridge_delete_partition_entry(`ptr`: Pointer,`project`: RustBuffer.ByValue,`fileName`: RustBuffer.ByValue,`inOutput`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_delete_project(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_delete_workspace_entry(`ptr`: Pointer,`project`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1033,9 +1047,13 @@ fun uniffi_ck_android_ffi_fn_method_kitchenbridge_import_source(`ptr`: Pointer,`
 ): RustBuffer.ByValue
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_file_json(`ptr`: Pointer,`path`: RustBuffer.ByValue,`computeSha256`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_file_with_name_json(`ptr`: Pointer,`path`: RustBuffer.ByValue,`fileNameHint`: RustBuffer.ByValue,`computeSha256`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_mpk_json(`ptr`: Pointer,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_partition_details_json(`ptr`: Pointer,`project`: RustBuffer.ByValue,`partName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_partition_entry_details_json(`ptr`: Pointer,`project`: RustBuffer.ByValue,`fileName`: RustBuffer.ByValue,`inOutput`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_vbmeta_json(`ptr`: Pointer,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1237,6 +1255,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_partition() != 9164.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_partition_entry() != 50445.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_delete_project() != 27864.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1264,10 +1285,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_file_json() != 19747.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_file_with_name_json() != 42062.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_mpk_json() != 28142.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_partition_details_json() != 65242.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_partition_entry_details_json() != 53742.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_ck_android_ffi_checksum_method_kitchenbridge_inspect_vbmeta_json() != 49715.toShort()) {
@@ -2061,6 +2088,8 @@ public interface KitchenBridgeInterface {
     
     fun `deletePartition`(`project`: kotlin.String, `partName`: kotlin.String)
     
+    fun `deletePartitionEntry`(`project`: kotlin.String, `fileName`: kotlin.String, `inOutput`: kotlin.Boolean)
+    
     fun `deleteProject`(`name`: kotlin.String)
     
     fun `deleteWorkspaceEntry`(`project`: kotlin.String, `relPath`: kotlin.String)
@@ -2079,9 +2108,13 @@ public interface KitchenBridgeInterface {
     
     fun `inspectFileJson`(`path`: kotlin.String, `computeSha256`: kotlin.Boolean): kotlin.String
     
+    fun `inspectFileWithNameJson`(`path`: kotlin.String, `fileNameHint`: kotlin.String?, `computeSha256`: kotlin.Boolean): kotlin.String
+    
     fun `inspectMpkJson`(`path`: kotlin.String): kotlin.String
     
     fun `inspectPartitionDetailsJson`(`project`: kotlin.String, `partName`: kotlin.String): kotlin.String
+    
+    fun `inspectPartitionEntryDetailsJson`(`project`: kotlin.String, `fileName`: kotlin.String, `inOutput`: kotlin.Boolean): kotlin.String
     
     fun `inspectVbmetaJson`(`path`: kotlin.String): kotlin.String
     
@@ -2302,6 +2335,18 @@ open class KitchenBridge: Disposable, AutoCloseable, KitchenBridgeInterface
     
 
     
+    @Throws(FfiException::class)override fun `deletePartitionEntry`(`project`: kotlin.String, `fileName`: kotlin.String, `inOutput`: kotlin.Boolean)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ck_android_ffi_fn_method_kitchenbridge_delete_partition_entry(
+        it, FfiConverterString.lower(`project`),FfiConverterString.lower(`fileName`),FfiConverterBoolean.lower(`inOutput`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `deleteProject`(`name`: kotlin.String)
         = 
     callWithPointer {
@@ -2415,6 +2460,19 @@ open class KitchenBridge: Disposable, AutoCloseable, KitchenBridgeInterface
     
 
     
+    @Throws(FfiException::class)override fun `inspectFileWithNameJson`(`path`: kotlin.String, `fileNameHint`: kotlin.String?, `computeSha256`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_file_with_name_json(
+        it, FfiConverterString.lower(`path`),FfiConverterOptionalString.lower(`fileNameHint`),FfiConverterBoolean.lower(`computeSha256`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `inspectMpkJson`(`path`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -2434,6 +2492,19 @@ open class KitchenBridge: Disposable, AutoCloseable, KitchenBridgeInterface
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_partition_details_json(
         it, FfiConverterString.lower(`project`),FfiConverterString.lower(`partName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `inspectPartitionEntryDetailsJson`(`project`: kotlin.String, `fileName`: kotlin.String, `inOutput`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_ck_android_ffi_fn_method_kitchenbridge_inspect_partition_entry_details_json(
+        it, FfiConverterString.lower(`project`),FfiConverterString.lower(`fileName`),FfiConverterBoolean.lower(`inOutput`),_status)
 }
     }
     )

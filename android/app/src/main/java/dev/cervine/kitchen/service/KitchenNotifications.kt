@@ -65,15 +65,6 @@ object KitchenNotifications {
         task: ActiveTaskState,
     ): Notification {
         val openPi = openMainPendingIntent(context, requestCode = 5101)
-        val cancelPi = PendingIntent.getBroadcast(
-            context,
-            5102,
-            Intent(context, KitchenActionReceiver::class.java).apply {
-                action = KitchenActionReceiver.ACTION_CANCEL_TASK
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
         val pct = task.progressPct?.coerceIn(0, 100)
         val indeterminate = pct == null
         val baseTitle = task.title.ifBlank { "Cervine Kitchen 任务" }
@@ -114,8 +105,8 @@ object KitchenNotifications {
             .setProgress(100, pct ?: 0, indeterminate)
             .setContentIntent(openPi)
 
-        if (!task.canceling) {
-            builder.addAction(0, "取消任务", cancelPi)
+        if (!task.canceling && !task.finishing) {
+            builder.addAction(0, "取消任务", KitchenActionReceiver.cancelPendingIntent(context, task.taskId))
         }
 
         applyLiveIslandExtras(
@@ -197,7 +188,9 @@ object KitchenNotifications {
         progressPct: Int?,
     ) {
         val extras = Bundle()
-        if (Build.VERSION.SDK_INT >= 36) {
+        if (Build.VERSION.SDK_INT >= 36 &&
+            context.getSystemService(NotificationManager::class.java)?.canPostPromotedNotifications() == true
+        ) {
             extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
             extras.putString(EXTRA_SHORT_CRITICAL_TEXT, shortText)
         }

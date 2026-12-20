@@ -32,6 +32,9 @@ pub struct CpioEntryMeta {
     pub symlink_target: Option<String>,
     pub rdev_major: u32,
     pub rdev_minor: u32,
+    /// Archive-local links are assigned a unique group across concatenated archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardlink_group: Option<u64>,
 }
 
 fn parse_hex_u32(slice: &[u8], field: &'static str) -> CkResult<u32> {
@@ -66,11 +69,39 @@ fn normalize_cpio_path(raw: &str) -> String {
     s
 }
 
+fn check_output_path(root: &Path, path: &Path) -> CkResult<()> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| CkError::InvalidPath(path.into()))?;
+    let mut current = root.to_owned();
+    for component in std::iter::once(None).chain(rel.iter().map(Some)) {
+        if let Some(component) = component {
+            current.push(component);
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let is_link = {
+                    use std::os::windows::fs::MetadataExt;
+                    meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT, includes junctions
+                };
+                #[cfg(not(windows))]
+                let is_link = meta.file_type().is_symlink();
+                if is_link {
+                    return Err(CkError::InvalidPath(current));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn try_create_symlink(target: &str, link_path: &Path) -> CkResult<()> {
     ensure_parent_dir(link_path)?;
     if link_path.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(link_path);
-        let _ = fs::remove_dir(link_path);
+        return Err(CkError::InvalidPath(link_path.into()));
     }
 
     #[cfg(unix)]
@@ -98,10 +129,13 @@ fn try_create_symlink(target: &str, link_path: &Path) -> CkResult<()> {
 /// Extract an SVR4 CPIO (`070701` newc or `070702` crc) archive into `out_dir`
 /// and save exact entry metadata JSON to `manifest_path`.
 pub fn extract_cpio(data: &[u8], out_dir: &Path, manifest_path: &Path) -> CkResult<usize> {
+    check_output_path(out_dir, out_dir)?;
     fs::create_dir_all(out_dir)?;
 
     let mut pos: usize = 0;
-    let mut entries: Vec<CpioEntryMeta> = Vec::new();
+    let mut entries = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut group_data = BTreeMap::new();
 
     while pos < data.len() {
         // Handle trailing NUL padding after or between archives.
@@ -138,6 +172,10 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path, manifest_path: &Path) -> CkResu
             ));
         };
 
+        let ino = parse_hex_u32(&hdr[6..14], "c_ino")?;
+        let nlink = parse_hex_u32(&hdr[38..46], "c_nlink")?;
+        let dev_major = parse_hex_u32(&hdr[62..70], "c_devmajor")?;
+        let dev_minor = parse_hex_u32(&hdr[70..78], "c_devminor")?;
         let mode = parse_hex_u32(&hdr[14..22], "c_mode")?;
         let uid = parse_hex_u32(&hdr[22..30], "c_uid")?;
         let gid = parse_hex_u32(&hdr[30..38], "c_gid")?;
@@ -175,9 +213,6 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path, manifest_path: &Path) -> CkResu
         })?;
 
         let data_start = align4(name_end)?;
-        if name_str == CPIO_TRAILER {
-            break;
-        }
 
         let data_end = data_start
             .checked_add(filesize)
@@ -190,6 +225,23 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path, manifest_path: &Path) -> CkResu
                     data.len()
                 ),
             ));
+        }
+
+        if name_str == CPIO_TRAILER {
+            groups.clear();
+            pos = align4(data_end)?;
+            while data
+                .get(pos..)
+                .is_some_and(|tail| tail.starts_with(&[0; 4]))
+            {
+                pos += 4;
+            }
+            if !data.get(pos..).is_some_and(|tail| {
+                tail.starts_with(CPIO_MAGIC_NEWC) || tail.starts_with(CPIO_MAGIC_CRC)
+            }) {
+                break;
+            }
+            continue;
         }
 
         let payload = &data[data_start..data_end];
@@ -215,53 +267,111 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path, manifest_path: &Path) -> CkResu
         }
 
         let target_path = sanitize_rel_path(out_dir, &norm_path)?;
-        let mut symlink_target: Option<String> = None;
-
-        match file_type {
-            S_IFDIR => {
-                fs::create_dir_all(&target_path)?;
+        let hardlink_group = if file_type == S_IFREG && nlink > 1 {
+            // Use the first entry's end offset as a stable unique ID, even when the
+            // next archive reuses this device and inode number.
+            let id = *groups
+                .entry((dev_major, dev_minor, ino))
+                .or_insert(pos as u64);
+            if !payload.is_empty() {
+                group_data.insert(id, payload);
             }
-            S_IFREG => {
-                ensure_parent_dir(&target_path)?;
-                fs::write(&target_path, payload)?;
-            }
-            S_IFLNK => {
-                let target_str = std::str::from_utf8(payload).map_err(|e| {
-                    CkError::invalid_format(
-                        "cpio",
-                        format!("invalid UTF-8 symlink target for '{norm_path}': {e}"),
-                    )
-                })?;
-                symlink_target = Some(target_str.to_string());
-                try_create_symlink(target_str, &target_path)?;
-            }
-            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
-                // Special device/IPC nodes cannot be materialized on Windows or unprivileged
-                // hosts; preserve exact mode and rdev major/minor in the manifest for repack.
-                ensure_parent_dir(&target_path)?;
-            }
-            _ => {
-                // Unknown type: preserve metadata without failing.
-            }
-        }
-
-        entries.push(CpioEntryMeta {
-            path: norm_path,
-            mode,
-            uid,
-            gid,
-            mtime,
-            symlink_target,
-            rdev_major,
-            rdev_minor,
-        });
+            Some(id)
+        } else {
+            None
+        };
+        let symlink_target = if file_type == S_IFLNK {
+            Some(
+                std::str::from_utf8(payload)
+                    .map_err(|e| {
+                        CkError::invalid_format(
+                            "cpio",
+                            format!("invalid symlink target for {norm_path}: {e}"),
+                        )
+                    })?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        entries.insert(
+            target_path,
+            (
+                CpioEntryMeta {
+                    path: norm_path,
+                    mode,
+                    uid,
+                    gid,
+                    mtime,
+                    symlink_target,
+                    rdev_major,
+                    rdev_minor,
+                    hardlink_group,
+                },
+                payload,
+            ),
+        );
     }
 
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let manifest_json = serde_json::to_vec_pretty(&entries)?;
+    // Check archive-declared parents even on hosts where creating links is disabled.
+    for path in entries.keys() {
+        for parent in path.ancestors().skip(1).take_while(|p| *p != out_dir) {
+            if entries
+                .get(parent)
+                .is_some_and(|(m, _)| m.symlink_target.is_some())
+            {
+                return Err(CkError::InvalidPath(parent.into()));
+            }
+        }
+    }
+    let mut symlinks = Vec::new();
+    let mut linked = BTreeMap::new();
+    let mut manifest = Vec::with_capacity(entries.len());
+    for (path, (meta, payload)) in entries {
+        check_output_path(out_dir, &path)?;
+        match meta.mode & S_IFMT {
+            S_IFDIR => fs::create_dir_all(&path)?,
+            S_IFREG => {
+                ensure_parent_dir(&path)?;
+                if let Some(id) = meta.hardlink_group {
+                    let bytes = group_data.get(&id).copied().unwrap_or_default();
+                    if let Some(source) = linked.get(&id) {
+                        if path.is_file() {
+                            fs::remove_file(&path)?;
+                        }
+                        if fs::hard_link(source, &path).is_err() {
+                            write_file_atomic(&path, bytes)?;
+                        }
+                    } else {
+                        write_file_atomic(&path, bytes)?;
+                        linked.insert(id, path);
+                    }
+                } else {
+                    write_file_atomic(&path, payload)?;
+                }
+            }
+            S_IFLNK => {
+                if let Some(target) = &meta.symlink_target {
+                    symlinks.push((path, target.clone()));
+                }
+            }
+            S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => ensure_parent_dir(&path)?,
+            _ => {}
+        }
+        manifest.push(meta);
+    }
+    if manifest_path.starts_with(out_dir) {
+        check_output_path(out_dir, manifest_path)?;
+    }
+    manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    let manifest_json = serde_json::to_vec_pretty(&manifest)?;
     write_file_atomic(manifest_path, &manifest_json)?;
 
-    Ok(entries.len())
+    for (path, target) in symlinks {
+        check_output_path(out_dir, &path)?;
+        try_create_symlink(&target, &path)?;
+    }
+    Ok(manifest.len())
 }
 
 #[derive(Debug)]
@@ -354,6 +464,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
     }
 
     let mut items: BTreeMap<String, PackItem> = BTreeMap::new();
+    let mut link_sources = BTreeMap::new();
 
     for entry in WalkDir::new(src_dir)
         .follow_links(false)
@@ -399,6 +510,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: Some(link_target.clone()),
                     rdev_major: m.rdev_major,
                     rdev_minor: m.rdev_minor,
+                    hardlink_group: None,
                 },
                 None => CpioEntryMeta {
                     path: rel_str.clone(),
@@ -409,6 +521,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: Some(link_target.clone()),
                     rdev_major: 0,
                     rdev_minor: 0,
+                    hardlink_group: None,
                 },
             };
             items.insert(
@@ -429,6 +542,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: None,
                     rdev_major: m.rdev_major,
                     rdev_minor: m.rdev_minor,
+                    hardlink_group: None,
                 },
                 None => CpioEntryMeta {
                     path: rel_str.clone(),
@@ -439,6 +553,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: None,
                     rdev_major: 0,
                     rdev_minor: 0,
+                    hardlink_group: None,
                 },
             };
             items.insert(
@@ -449,7 +564,13 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                 },
             );
         } else if ft.is_file() {
-            let payload = fs::read(path)?;
+            // Read only the last member of a hardlink group during emission.
+            let payload = if let Some(id) = existing_meta.and_then(|m| m.hardlink_group) {
+                link_sources.entry(id).or_insert_with(|| path.to_owned());
+                Vec::new()
+            } else {
+                fs::read(path)?
+            };
             let meta = match existing_meta {
                 Some(m) => CpioEntryMeta {
                     path: rel_str.clone(),
@@ -460,6 +581,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: None,
                     rdev_major: m.rdev_major,
                     rdev_minor: m.rdev_minor,
+                    hardlink_group: m.hardlink_group,
                 },
                 None => CpioEntryMeta {
                     path: rel_str.clone(),
@@ -470,6 +592,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
                     symlink_target: None,
                     rdev_major: 0,
                     rdev_minor: 0,
+                    hardlink_group: None,
                 },
             };
             items.insert(rel_str, PackItem { meta, payload });
@@ -501,12 +624,51 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
     let mut out = Vec::new();
     let mut next_ino: u32 = 300_000;
 
+    #[derive(Default)]
+    struct LinkGroup<'a> {
+        ino: Option<u32>,
+        count: u32,
+        last: &'a str,
+    }
+
+    let mut links = BTreeMap::<u64, LinkGroup>::new();
+    for item in items.values() {
+        if let Some(id) = item
+            .meta
+            .hardlink_group
+            .filter(|_| item.meta.mode & S_IFMT == S_IFREG)
+        {
+            let group = links.entry(id).or_default();
+            group.count = group
+                .count
+                .checked_add(1)
+                .ok_or_else(|| CkError::InvalidArgument("too many hardlinks".into()))?;
+            group.last = &item.meta.path;
+        }
+    }
     for item in items.values() {
         let ftype = item.meta.mode & S_IFMT;
-        let nlink = if ftype == S_IFDIR { 2 } else { 1 };
+        let mut ino = next_ino;
+        let mut nlink = if ftype == S_IFDIR { 2 } else { 1 };
+        let mut payload = &item.payload;
+        let linked_data;
+        if let Some(id) = item.meta.hardlink_group.filter(|_| ftype == S_IFREG) {
+            let group = links
+                .get_mut(&id)
+                .ok_or_else(|| CkError::invalid_format("cpio", "missing hardlink group"))?;
+            ino = *group.ino.get_or_insert(next_ino);
+            nlink = group.count;
+            if group.last == item.meta.path {
+                let source = link_sources
+                    .get(&id)
+                    .ok_or_else(|| CkError::invalid_format("cpio", "missing hardlink source"))?;
+                linked_data = fs::read(source)?;
+                payload = &linked_data;
+            }
+        }
         write_newc_entry(
             &mut out,
-            next_ino,
+            ino,
             item.meta.mode,
             item.meta.uid,
             item.meta.gid,
@@ -515,7 +677,7 @@ pub fn pack_cpio(src_dir: &Path, manifest_path: Option<&Path>) -> CkResult<Vec<u
             item.meta.rdev_major,
             item.meta.rdev_minor,
             &item.meta.path,
-            &item.payload,
+            payload,
         )?;
         next_ino = next_ino.wrapping_add(1);
     }
@@ -552,6 +714,7 @@ mod tests {
                 symlink_target: None,
                 rdev_major: 0,
                 rdev_minor: 0,
+                hardlink_group: None,
             },
             CpioEntryMeta {
                 path: "dev/console".to_string(),
@@ -562,6 +725,7 @@ mod tests {
                 symlink_target: None,
                 rdev_major: 5,
                 rdev_minor: 1,
+                hardlink_group: None,
             },
             CpioEntryMeta {
                 path: "init".to_string(),
@@ -572,6 +736,7 @@ mod tests {
                 symlink_target: None,
                 rdev_major: 0,
                 rdev_minor: 0,
+                hardlink_group: None,
             },
             CpioEntryMeta {
                 path: "sbin/sh".to_string(),
@@ -582,6 +747,7 @@ mod tests {
                 symlink_target: Some("/system/bin/sh".to_string()),
                 rdev_major: 0,
                 rdev_minor: 0,
+                hardlink_group: None,
             },
         ];
         fs::create_dir_all(src_dir.join("dev")).expect("mkdir dev");
@@ -608,6 +774,116 @@ mod tests {
             packed1, packed2,
             "CPIO roundtrip must be byte-for-byte identical"
         );
+    }
+
+    #[test]
+    fn hardlinks_use_last_payload_and_reset_at_padded_trailers() {
+        let mut raw = Vec::new();
+        for (i, (left, right, bytes)) in [("a", "b", b"one"), ("c", "d", b"two")]
+            .into_iter()
+            .enumerate()
+        {
+            let start = raw.len();
+            write_newc_entry(&mut raw, 42, S_IFREG, 0, 0, 2, 0, 0, 0, left, &[]).unwrap();
+            if i == 1 {
+                raw[start..start + 6].copy_from_slice(CPIO_MAGIC_CRC);
+            }
+            write_newc_entry(&mut raw, 42, S_IFREG, 0, 0, 2, 0, 0, 0, right, bytes).unwrap();
+            let extra = raw.len();
+            write_newc_entry(
+                &mut raw,
+                42,
+                S_IFREG,
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+                &format!("extra{i}"),
+                b"other",
+            )
+            .unwrap();
+            raw[extra + 69 + i * 8] = b'1';
+            write_newc_entry(&mut raw, 0, 0, 0, 0, 1, 0, 0, 0, CPIO_TRAILER, &[]).unwrap();
+            raw.extend([0; 512]);
+        }
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("out");
+        let meta = dir.path().join("meta");
+        assert_eq!(extract_cpio(&raw, &root, &meta).unwrap(), 6);
+        for name in ["a", "b", "c", "d", "extra0", "extra1"] {
+            let expected: &[u8] = match name {
+                "a" | "b" => b"one",
+                "c" | "d" => b"two",
+                _ => b"other",
+            };
+            assert_eq!(fs::read(root.join(name)).unwrap(), expected);
+        }
+        let packed = pack_cpio(&root, Some(&meta)).unwrap();
+        let mut pos = 0;
+        let mut inos = vec![];
+        for len in [0, 3, 0, 3] {
+            let h = &packed[pos..];
+            inos.push(parse_hex_u32(&h[6..14], "ino").unwrap());
+            assert_eq!(parse_hex_u32(&h[38..46], "nlink").unwrap(), 2);
+            assert_eq!(parse_hex_u32(&h[54..62], "size").unwrap(), len);
+            pos += 112 + align4(len as usize).unwrap();
+        }
+        assert_eq!(inos[0], inos[1]);
+        assert_eq!(inos[2], inos[3]);
+        assert_ne!(inos[0], inos[2]);
+        let again = dir.path().join("again");
+        extract_cpio(&packed, &again, &meta).unwrap();
+        assert_eq!(fs::read(again.join("a")).unwrap(), b"one");
+        assert_eq!(fs::read(again.join("d")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn rejects_archive_symlink_parents_in_either_order() {
+        for reverse in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut raw = Vec::new();
+            for link in [reverse, !reverse] {
+                let (mode, path, bytes): (u32, &str, &[u8]) = if link {
+                    (S_IFLNK, "link", b"..")
+                } else {
+                    (S_IFREG, "link/escape", b"bad")
+                };
+                write_newc_entry(&mut raw, 1, mode, 0, 0, 1, 0, 0, 0, path, bytes).unwrap();
+            }
+            assert!(matches!(
+                extract_cpio(&raw, &dir.path().join("out"), &dir.path().join("meta")),
+                Err(CkError::InvalidPath(_))
+            ));
+            assert!(!dir.path().join("escape").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_symlinks_are_not_followed() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink("..", root.join("link")).unwrap();
+        let mut raw = Vec::new();
+        write_newc_entry(
+            &mut raw,
+            1,
+            S_IFREG,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            "link/escape",
+            b"bad",
+        )
+        .unwrap();
+        assert!(extract_cpio(&raw, &root, &dir.path().join("meta")).is_err());
+        assert!(!dir.path().join("escape").exists());
     }
 
     #[test]

@@ -120,7 +120,9 @@ fun PackagingTabScreen(
     var erofsCompression by rememberSaveable { mutableStateOf("lz4hc") }
     var erofsLevel by rememberSaveable { mutableIntStateOf(9) }
     var packOutputFormat by rememberSaveable { mutableStateOf("raw") }
-    var patchMetadataEnabled by rememberSaveable { mutableStateOf(true) }
+    var patchMetadataEnabled by rememberSaveable(state.settings.selinuxPatch) {
+        mutableStateOf(state.settings.selinuxPatch)
+    }
     var removeSourceDir by rememberSaveable { mutableStateOf(false) }
 
     // Card 2: Super lpmake state
@@ -199,8 +201,8 @@ fun PackagingTabScreen(
                 actions.patchMetadata(
                     PatchMetadataRequestDto(
                         partitions = selectedPackDirs.toList(),
-                        patchFsConfig = true,
-                        patchFileContexts = true,
+                        patchFsConfig = patchMetadataEnabled,
+                        patchFileContexts = patchMetadataEnabled,
                     ),
                 )
             },
@@ -561,7 +563,7 @@ private fun PackPartitionsCard(
                 text = "修补配置",
                 icon = KitchenIcons.Shield,
                 style = ButtonStyle.SECONDARY,
-                enabled = enabled && selectedDirs.isNotEmpty(),
+                enabled = enabled && patchMetadata && selectedDirs.isNotEmpty(),
                 modifier = Modifier.weight(1f),
                 onClick = onPatchMetadataOnly,
             )

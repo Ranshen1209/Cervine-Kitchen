@@ -2,6 +2,7 @@ import { formatBytes, formatDateTime } from '../core/format';
 import {
   filterPartitions,
   PARTITION_KIND_LABELS,
+  partitionEntryKey,
   partitionPrimaryAction,
   pruneSelection,
   selectionState,
@@ -285,28 +286,28 @@ export function createProjectsView(ctx: ViewContext): View {
   }
 
   function selectedEntries(): PartitionEntry[] {
-    return store.get().partitions.filter((p) => selected.has(p.name));
+    return store.get().partitions.filter((p) => selected.has(partitionEntryKey(p)));
   }
 
   function toggleAll(): void {
-    selected = toggleAllVisible(visible().map((p) => p.name), selected);
+    selected = toggleAllVisible(visible().map(partitionEntryKey), selected);
     renderTable();
   }
 
-  function toggleOne(name: string, on: boolean): void {
-    if (on) selected.add(name);
-    else selected.delete(name);
+  function toggleOne(key: string, on: boolean): void {
+    if (on) selected.add(key);
+    else selected.delete(key);
     syncSelectionUi();
   }
 
   function syncSelectionUi(): void {
     const vis = visible();
-    const state = selectionState(vis.map((p) => p.name), selected);
+    const state = selectionState(vis.map(partitionEntryKey), selected);
     headCheck.checked = state === 'all';
     headCheck.indeterminate = state === 'some';
     headCheck.disabled = vis.length === 0;
-    for (const tr of table.tbody.querySelectorAll<HTMLTableRowElement>('tr[data-name]')) {
-      const on = selected.has(tr.dataset.name ?? '');
+    for (const tr of table.tbody.querySelectorAll<HTMLTableRowElement>('tr[data-key]')) {
+      const on = selected.has(tr.dataset.key ?? '');
       tr.classList.toggle('is-selected', on);
       const cb = tr.querySelector<HTMLInputElement>('input.cv-check');
       if (cb) cb.checked = on;
@@ -331,11 +332,13 @@ export function createProjectsView(ctx: ViewContext): View {
   }
 
   function row(p: PartitionEntry): HTMLTableRowElement {
+    const key = partitionEntryKey(p);
+    const label = p.fileName || p.name;
     const action = partitionPrimaryAction(p);
-    const cb = checkbox({ label: `选择 ${p.name}`, checked: selected.has(p.name), onChange: (v) => toggleOne(p.name, v) });
+    const cb = checkbox({ label: `选择 ${label}${p.inOutput ? '（输出）' : ''}`, checked: selected.has(key), onChange: (v) => toggleOne(key, v) });
     const tr = h(
       'tr',
-      { data: { name: p.name }, class: selected.has(p.name) ? 'is-selected' : undefined },
+      { data: { key, name: p.name }, class: selected.has(key) ? 'is-selected' : undefined },
       h('td', { class: 'col-check' }, cb),
       h(
         'th',
@@ -353,20 +356,20 @@ export function createProjectsView(ctx: ViewContext): View {
         h(
           'div',
           { class: 'cv-row-actions' },
-          button({ icon: 'info', size: 'sm', variant: 'ghost', title: `查看 ${p.name} 详情`, onClick: () => void inspect(p) }),
+          button({ icon: 'info', size: 'sm', variant: 'ghost', title: `查看 ${label} 详情`, onClick: () => void inspect(p) }),
           action === 'unpack'
-            ? button({ icon: 'unpack', size: 'sm', variant: 'ghost', title: `解包 ${p.name}`, onClick: () => void unpack([p.name]) })
+            ? button({ icon: 'unpack', size: 'sm', variant: 'ghost', title: `解包 ${label}`, onClick: () => void unpack([key]) })
             : null,
           action === 'pack'
             ? button({ icon: 'pack', size: 'sm', variant: 'ghost', title: `打包 ${p.name}`, onClick: () => void openPackDialog(ctx, [p.name]) })
             : null,
-          button({ icon: 'trash', size: 'sm', variant: 'ghost', title: `删除 ${p.name}`, onClick: () => void deletePartitions([p]) }),
+          button({ icon: 'trash', size: 'sm', variant: 'ghost', title: `删除 ${label}`, onClick: () => void deletePartitions([p]) }),
         ),
       ),
     );
     tr.addEventListener('click', (ev) => {
       if (ev.target instanceof Element && ev.target.closest('button, input, a')) return;
-      toggleOne(p.name, !selected.has(p.name));
+      toggleOne(key, !selected.has(key));
     });
     return tr;
   }
@@ -424,7 +427,7 @@ export function createProjectsView(ctx: ViewContext): View {
   }
 
   async function unpackSelected(): Promise<void> {
-    await unpack(selectedEntries().filter((p) => partitionPrimaryAction(p) === 'unpack').map((p) => p.name));
+    await unpack(selectedEntries().filter((p) => partitionPrimaryAction(p) === 'unpack').map(partitionEntryKey));
   }
 
   async function packSelected(): Promise<void> {
@@ -465,21 +468,23 @@ export function createProjectsView(ctx: ViewContext): View {
   async function deletePartitions(entries: PartitionEntry[]): Promise<void> {
     const project = app.requireProject();
     if (!project || entries.length === 0) return;
+    const singleLabel = entries[0]?.fileName || entries[0]?.name;
     const ok = await confirmDialog({
-      title: entries.length === 1 ? `删除分区“${entries[0]?.name}”` : `删除 ${entries.length} 个分区条目`,
+      title: entries.length === 1 ? `删除“${singleLabel}”` : `删除 ${entries.length} 个分区条目`,
       message: '将从项目中永久删除以下镜像或已解包目录，此操作无法撤销。',
-      details: entries.map((p) => p.fileName || p.name),
+      details: entries.map((p) => `${p.inOutput ? 'output/' : ''}${p.fileName || p.name}`),
       confirmText: '永久删除',
     });
     if (!ok) return;
     let removed = 0;
     for (const p of entries) {
+      const fileName = p.fileName || p.name;
       try {
-        await app.api.deletePartition(project, p.name);
+        await app.api.deletePartition(project, fileName, { exact: true, inOutput: p.inOutput });
         removed += 1;
-        selected.delete(p.name);
+        selected.delete(partitionEntryKey(p));
       } catch (err) {
-        app.reportError(`删除 ${p.name} 失败`, err);
+        app.reportError(`删除 ${fileName} 失败`, err);
       }
     }
     if (removed > 0) {
@@ -496,11 +501,12 @@ export function createProjectsView(ctx: ViewContext): View {
   async function inspect(p: PartitionEntry): Promise<void> {
     const project = app.requireProject();
     if (!project) return;
+    const fileName = p.fileName || p.name;
     let details: PartitionDetails;
     try {
-      details = await app.api.partitionDetails(project, p.name);
+      details = await app.api.partitionDetails(project, fileName, { exact: true, inOutput: p.inOutput });
     } catch (err) {
-      app.reportError(`读取 ${p.name} 详情失败`, err);
+      app.reportError(`读取 ${fileName} 详情失败`, err);
       return;
     }
     const summary = h(
@@ -546,7 +552,7 @@ export function createProjectsView(ctx: ViewContext): View {
     renderTable();
   });
   store.select((s) => s.partitions, (parts) => {
-    selected = pruneSelection(selected, parts.map((p) => p.name));
+    selected = pruneSelection(selected, parts.map(partitionEntryKey));
     renderTable();
   });
   store.select((s) => s.workspaceLoading, renderTable);

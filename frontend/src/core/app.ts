@@ -1,8 +1,8 @@
 import { Api } from './api';
-import { EventStream, type StreamState } from './events';
+import { EventStream, type SocketFactory, type StreamState } from './events';
 import { baseName, formatDuration } from './format';
 import { IMPORT_FILTERS } from './sniff';
-import { LogBuffer, Store, upsertJob, type JobView } from './state';
+import { LogBuffer, normalizeJobStatus, Store, upsertJob, type JobView } from './state';
 import type {
   HealthInfo,
   JobHandle,
@@ -77,6 +77,7 @@ export class AppController {
   constructor(
     readonly api: Api,
     private readonly notify: Notifier,
+    private readonly socketFactory?: SocketFactory,
   ) {}
 
   async start(): Promise<void> {
@@ -175,15 +176,23 @@ export class AppController {
   async syncJobs(): Promise<void> {
     try {
       const res = await this.api.jobs();
-      let jobs = this.store.get().jobs;
-      for (const info of res.jobs ?? []) {
-        const view = jobFromInfo(info);
-        if (view) jobs = upsertJob(jobs, view);
-      }
-      this.store.set({ jobs });
+      const items = [...(res.jobs ?? [])].reverse();
+      this.store.set((s) => {
+        let jobs = s.jobs;
+        for (const info of items) {
+          const view = jobFromInfo(info);
+          if (view) jobs = upsertJob(jobs, view);
+        }
+        return { jobs };
+      });
     } catch {
       /* job listing is optional; the event stream remains authoritative */
     }
+  }
+
+  async resyncState(): Promise<void> {
+    await Promise.all([this.syncJobs(), this.refreshProjects()]);
+    await this.refreshWorkspace();
   }
 
   /* --------------------------------------------------------- Projects */
@@ -293,26 +302,37 @@ export class AppController {
       case 'workspace_changed':
         void this.refreshProjects().then(() => this.refreshWorkspace());
         break;
+      case 'resync':
+        this.log('warn', `实时事件流丢失 ${event.skipped} 条事件，正在重新同步任务与工作区`);
+        void this.resyncState();
+        break;
     }
   }
 
   private connectEvents(): void {
-    if (typeof location === 'undefined') return;
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    this.stream = new EventStream(`${proto}//${location.host}/ws/events`, {
-      onEvent: (ev) => this.handleEvent(ev),
-      onState: (state) => {
-        const prev = this.store.get().socket;
-        this.store.set({ socket: state });
-        if (state === 'open' && prev !== 'open') {
-          this.log('info', '实时事件通道已连接');
-          if (this.store.get().backend !== 'online') void this.refreshAll();
-          else void this.syncJobs();
-        } else if (state === 'closed' && prev === 'open') {
-          this.log('warn', '实时事件通道已断开，正在自动重连');
-        }
+    if (typeof location === 'undefined' && !this.socketFactory) return;
+    const url =
+      typeof location !== 'undefined'
+        ? `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/events`
+        : 'ws://localhost/ws/events';
+    this.stream = new EventStream(
+      url,
+      {
+        onEvent: (ev) => this.handleEvent(ev),
+        onState: (state) => {
+          const prev = this.store.get().socket;
+          this.store.set({ socket: state });
+          if (state === 'open' && prev !== 'open') {
+            this.log('info', '实时事件通道已连接');
+            if (this.store.get().backend !== 'online') void this.refreshAll();
+            else void this.resyncState();
+          } else if (state === 'closed' && prev === 'open') {
+            this.log('warn', '实时事件通道已断开，正在自动重连');
+          }
+        },
       },
-    });
+      this.socketFactory,
+    );
     this.stream.start();
   }
 
@@ -370,7 +390,7 @@ export class AppController {
 function jobFromInfo(info: JobInfo): (Partial<JobView> & { id: string }) | null {
   const id = info.id ?? info.jobId;
   if (!id) return null;
-  const status = info.status === 'completed' || info.status === 'failed' || info.status === 'canceled' ? info.status : 'running';
+  const status = normalizeJobStatus(info.status);
   return {
     id,
     title: info.title ?? id,
@@ -378,5 +398,7 @@ function jobFromInfo(info: JobInfo): (Partial<JobView> & { id: string }) | null 
     percent: typeof info.percent === 'number' ? info.percent : null,
     message: info.message ?? '',
     startedAt: info.startedAt ?? new Date().toISOString(),
+    durationMs: typeof info.durationMs === 'number' ? info.durationMs : undefined,
+    error: typeof info.error === 'string' ? info.error : undefined,
   };
 }

@@ -12,6 +12,7 @@ Zero external Python dependencies (uses Python 3 standard library + macOS built-
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import plistlib
@@ -63,7 +64,7 @@ def read_workspace_version(root: Path) -> str:
             match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
             if match:
                 return match.group(1)
-    return "0.2.0"
+    return "0.3.0"
 
 
 def normalize_arch(raw_arch: str) -> str:
@@ -96,6 +97,23 @@ def require_tool(name: str) -> None:
         raise RuntimeError(f"Required macOS tool '{name}' was not found on PATH.")
 
 
+def cargo_target_dir(root: Path) -> Path:
+    require_tool("cargo")
+    output = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        cwd=str(root),
+        encoding="utf-8",
+    )
+    return Path(json.loads(output)["target_directory"])
+
+
+def resolve_release_bin_dir(root: Path, target: str | None) -> Path:
+    target_dir = cargo_target_dir(root)
+    if target:
+        return target_dir / target / "release"
+    return target_dir / "release"
+
+
 def build_rust_binaries(
     root: Path,
     target: str | None,
@@ -122,9 +140,7 @@ def build_rust_binaries(
     run_cmd(desktop_cmd, cwd=root)
     run_cmd(cli_cmd, cwd=root)
 
-    if target:
-        return root / "target" / target / "release"
-    return root / "target" / "release"
+    return resolve_release_bin_dir(root, target)
 
 
 def generate_icns(icon_png: Path, out_icns: Path) -> None:
@@ -369,11 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.bin_dir is not None:
         bin_dir = args.bin_dir.resolve()
     elif args.skip_build:
-        bin_dir = (
-            root / "target" / args.target / "release"
-            if args.target
-            else root / "target" / "release"
-        )
+        bin_dir = resolve_release_bin_dir(root, args.target)
     else:
         bin_dir = build_rust_binaries(
             root=root,

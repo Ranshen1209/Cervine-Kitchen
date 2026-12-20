@@ -1,5 +1,13 @@
 import { formatBytes, GiB } from '../core/format';
-import { DYNAMIC_PARTITION_NAMES, isSuperCandidate, partitionPrimaryAction, stripSlotSuffix, suggestSuperSize } from '../core/state';
+import {
+  DYNAMIC_PARTITION_NAMES,
+  isSuperCandidate,
+  partitionEntryKey,
+  partitionPrimaryAction,
+  selectZipPreviewEntries,
+  stripSlotSuffix,
+  suggestSuperSize,
+} from '../core/state';
 import type { ConvertDstFormat, ConvertSrcFormat, PartitionEntry, SlotMode } from '../core/types';
 import {
   button,
@@ -24,7 +32,13 @@ import type { View, ViewContext } from './context';
 interface Checklist {
   root: HTMLElement;
   selected: Set<string>;
-  render(items: readonly PartitionEntry[], keyOf: (p: PartitionEntry) => string, preset?: (p: PartitionEntry) => boolean): void;
+  render(
+    items: readonly PartitionEntry[],
+    keyOf: (p: PartitionEntry) => string,
+    preset?: (p: PartitionEntry) => boolean,
+    labelOf?: (p: PartitionEntry) => string,
+  ): void;
+  clear(): void;
   onChange(fn: () => void): void;
 }
 
@@ -33,7 +47,11 @@ function createChecklist(label: string, emptyText: string): Checklist {
   const listeners: (() => void)[] = [];
   const list = h('div', { class: 'ck-checklist', attrs: { role: 'group', 'aria-label': label } });
   const count = h('span', { class: 'ck-checklist-count tabular-nums' });
-  let current: { items: readonly PartitionEntry[]; keyOf: (p: PartitionEntry) => string } = { items: [], keyOf: (p) => p.name };
+  let current: {
+    items: readonly PartitionEntry[];
+    keyOf: (p: PartitionEntry) => string;
+    labelOf: (p: PartitionEntry) => string;
+  } = { items: [], keyOf: partitionEntryKey, labelOf: partitionEntryKey };
   const emit = (): void => {
     setText(count, `已选 ${selected.size} / ${current.items.length}`);
     for (const fn of listeners) fn();
@@ -60,7 +78,7 @@ function createChecklist(label: string, emptyText: string): Checklist {
   const root = h('div', { class: 'ck-checklist-wrap' }, head, list);
 
   function draw(): void {
-    const { items, keyOf } = current;
+    const { items, keyOf, labelOf } = current;
     if (items.length === 0) {
       setChildren(list, h('p', { class: 'ck-checklist-empty', text: emptyText }));
     } else {
@@ -68,6 +86,7 @@ function createChecklist(label: string, emptyText: string): Checklist {
         list,
         items.map((p) => {
           const key = keyOf(p);
+          const display = labelOf(p);
           const cb = checkbox({
             label: key,
             checked: selected.has(key),
@@ -80,9 +99,9 @@ function createChecklist(label: string, emptyText: string): Checklist {
           });
           const item = h(
             'label',
-            { class: ['ck-check-item', selected.has(key) && 'is-checked'] },
+            { class: ['ck-check-item', selected.has(key) && 'is-checked'], data: { key } },
             cb,
-            h('span', { class: 'ck-check-name cv-mono', text: key }),
+            h('span', { class: 'ck-check-name cv-mono', text: display, attrs: { title: p.path || key } }),
             h('span', { class: 'ck-check-size tabular-nums', text: formatBytes(p.sizeBytes) }),
           );
           return item;
@@ -97,17 +116,35 @@ function createChecklist(label: string, emptyText: string): Checklist {
   return {
     root,
     selected,
-    render(items, keyOf, preset) {
+    render(items, keyOf, preset, labelOf) {
       const keys = new Set(items.map(keyOf));
       const first = current.items.length === 0;
-      current = { items, keyOf };
+      current = { items, keyOf, labelOf: labelOf ?? keyOf };
       for (const k of [...selected]) if (!keys.has(k)) selected.delete(k);
       if (first && preset) for (const p of items) if (preset(p)) selected.add(keyOf(p));
       draw();
     },
+    clear() {
+      selected.clear();
+      current = { items: [], keyOf: current.keyOf, labelOf: current.labelOf };
+    },
     onChange(fn) {
       listeners.push(fn);
     },
+  };
+}
+
+function makeChecklistLabel(items: readonly PartitionEntry[], mode: 'super' | 'convert'): (p: PartitionEntry) => string {
+  const hasOutput = items.some((p) => p.inOutput);
+  const counts = new Map<string, number>();
+  for (const p of items) {
+    const base = mode === 'super' ? p.name : p.fileName || p.name;
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  return (p) => {
+    const base = mode === 'super' ? p.name : p.fileName || p.name;
+    if (hasOutput || (counts.get(base) ?? 0) > 1) return partitionEntryKey(p);
+    return base;
   };
 }
 
@@ -163,8 +200,12 @@ export function createPackagingView(ctx: ViewContext): View {
   const superTotal = h('span', { class: 'ck-card-foot-text tabular-nums' });
   const superBtn = button({ icon: 'layers', label: '生成 super.img', variant: 'primary', onClick: () => void withBusy(superBtn, submitSuper) });
 
+  function superSelectedEntries(): PartitionEntry[] {
+    return store.get().partitions.filter((p) => isSuperCandidate(p) && superList.selected.has(partitionEntryKey(p)));
+  }
+
   function superSelectedSizes(): number[] {
-    return store.get().partitions.filter((p) => isSuperCandidate(p) && superList.selected.has(p.name)).map((p) => p.sizeBytes);
+    return superSelectedEntries().map((p) => p.sizeBytes);
   }
 
   function syncSuperSize(): void {
@@ -183,9 +224,11 @@ export function createPackagingView(ctx: ViewContext): View {
   async function submitSuper(): Promise<void> {
     const project = app.requireProject();
     if (!project) return;
-    const partitions = [...superList.selected];
+    const selectedItems = superSelectedEntries();
+    const partitions = selectedItems.map(partitionEntryKey);
+    if (partitions.length === 0) return;
     const size = Number(sizeInput.value);
-    const sum = superSelectedSizes().reduce((a, b) => a + b, 0);
+    const sum = selectedItems.reduce((a, p) => a + p.sizeBytes, 0);
     if (!Number.isSafeInteger(size) || size <= 0) {
       app.toast('Super 分区大小必须是正整数（字节）', 'warning');
       sizeInput.focus();
@@ -296,7 +339,10 @@ export function createPackagingView(ctx: ViewContext): View {
   async function submitConvert(): Promise<void> {
     const project = app.requireProject();
     if (!project) return;
-    const files = [...convertList.selected];
+    const files = store
+      .get()
+      .partitions.filter((p) => partitionPrimaryAction(p) === 'unpack' && p.kind === 'image' && convertList.selected.has(partitionEntryKey(p)))
+      .map(partitionEntryKey);
     if (files.length === 0) return;
     if (convertDelete.get()) {
       const ok = await confirmDialog({ title: '转换后删除源文件', message: '转换成功后将删除以下源文件。', details: files, confirmText: '确认并转换' });
@@ -354,12 +400,14 @@ export function createPackagingView(ctx: ViewContext): View {
   thresholdField.hidden = true;
   const zipStats = h('div', { class: 'cv-kv-grid ck-zip-stats' });
   function syncZipStats(): void {
-    const outputs = store.get().partitions.filter((p) => p.inOutput);
+    const { partitions, settings, activeProject } = store.get();
+    const structure = settings?.projectStructure ?? (partitions.some((p) => p.inOutput) ? 'split' : 'single');
+    const outputs = selectZipPreviewEntries(partitions, structure, activeProject);
     const total = outputs.reduce((s, p) => s + p.sizeBytes, 0);
     const code = deviceCode.value.trim();
     setChildren(
       zipStats,
-      kvCell('输出目录分区', `${outputs.length} 个`),
+      kvCell(structure === 'split' ? '输出目录分区' : '工作区待封装文件', `${outputs.length} 个`),
       kvCell('镜像合计', formatBytes(total)),
       kvCell('包类型', hybrid.get() ? '混合包（卡刷与线刷）' : 'Recovery 卡刷包'),
       kvCell('机型校验', code || '跳过校验', { mono: !!code, muted: !code }),
@@ -421,8 +469,16 @@ export function createPackagingView(ctx: ViewContext): View {
       );
     }
     const dynamicNames = new Set<string>(DYNAMIC_PARTITION_NAMES);
-    superList.render(partitions.filter(isSuperCandidate), (p) => p.name, (p) => dynamicNames.has(stripSlotSuffix(p.name)));
-    convertList.render(partitions.filter((p) => partitionPrimaryAction(p) === 'unpack' && p.kind === 'image'), (p) => p.fileName || p.name);
+    const superItems = partitions.filter(isSuperCandidate);
+    const outputSuperNames = new Set(superItems.filter((p) => p.inOutput).map((p) => p.name));
+    superList.render(
+      superItems,
+      partitionEntryKey,
+      (p) => dynamicNames.has(stripSlotSuffix(p.name)) && (p.inOutput || !outputSuperNames.has(p.name)),
+      makeChecklistLabel(superItems, 'super'),
+    );
+    const convertItems = partitions.filter((p) => partitionPrimaryAction(p) === 'unpack' && p.kind === 'image');
+    convertList.render(convertItems, partitionEntryKey, undefined, makeChecklistLabel(convertItems, 'convert'));
     convertBtn.disabled = convertList.selected.size === 0;
     if (!deviceCode.value && summary?.device.device) setInputValue(deviceCode, summary.device.device);
     syncSuperSize();
@@ -430,11 +486,14 @@ export function createPackagingView(ctx: ViewContext): View {
   }
 
   store.select((s) => s.activeProject, () => {
+    superList.clear();
+    convertList.clear();
     setInputValue(deviceCode, '');
     render();
   });
   store.select((s) => s.partitions, render);
   store.select((s) => s.summary, render);
+  store.select((s) => s.settings, syncZipStats);
   store.select((s) => s.backend, render);
   render();
 

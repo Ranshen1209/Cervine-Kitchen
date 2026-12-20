@@ -106,6 +106,12 @@ impl std::fmt::Display for ImageFormat {
     }
 }
 
+pub const KDZ_MAGICS: [[u8; 8]; 3] = [
+    *b"(\x05\x00\x0041%\x80",
+    *b"\x18\x05\x00\x002yDP",
+    *b"(\x05\x00\x00$8\"%",
+];
+
 fn match_at(buf: &[u8], offset: usize, magic: &[u8]) -> bool {
     buf.len() >= offset + magic.len() && &buf[offset..offset + magic.len()] == magic
 }
@@ -119,10 +125,11 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
     if match_at(buf, 0, &[0x3a, 0xff, 0x26, 0xed]) {
         return ImageFormat::Sparse;
     }
-    if match_at(buf, 0, b"ANDROID!") {
+    let mtk = match_at(buf, 0, &[0x88, 0x16, 0x88, 0x58]);
+    if match_at(buf, 0, b"ANDROID!") || (mtk && match_at(buf, 512, b"ANDROID!")) {
         return ImageFormat::Boot;
     }
-    if match_at(buf, 0, b"VNDRBOOT") {
+    if match_at(buf, 0, b"VNDRBOOT") || (mtk && match_at(buf, 512, b"VNDRBOOT")) {
         return ImageFormat::VendorBoot;
     }
     if match_at(buf, 0, b"AVB0") {
@@ -155,7 +162,7 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
     if match_at(buf, 0, &[0x04, 0x22, 0x4d, 0x18]) || match_at(buf, 0, &[0x03, 0x21, 0x4c, 0x18]) {
         return ImageFormat::Lz4;
     }
-    if match_at(buf, 0, b"\x28\x05\x00\x00\x24\x38\x22\x25") {
+    if KDZ_MAGICS.iter().any(|magic| buf.starts_with(magic)) {
         return ImageFormat::Kdz;
     }
     if match_at(buf, 0, &[0x32, 0x96, 0x18, 0x74]) {
@@ -182,7 +189,7 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
     if match_at(buf, 0, b"NTPI") {
         return ImageFormat::Ntpi;
     }
-    if match_at(buf, 0, b"MPK\x00") || match_at(buf, 0, b"MIO_MPK") {
+    if buf.starts_with(b"!MPK") || match_at(buf, 0, b"MPK\x00") || match_at(buf, 0, b"MIO_MPK") {
         return ImageFormat::Mpk;
     }
     if match_at(buf, 0, &[0x89, b'P', b'N', b'G']) {
@@ -195,17 +202,19 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
         return ImageFormat::GuokeLogo;
     }
     // MediaTek logo.img: MTK header magic 0x58881688 (LE) with name field (8..40) starting with "logo"
-    if match_at(buf, 0, &[0x88, 0x16, 0x88, 0x58])
+    if mtk
         && buf
             .get(8..12)
             .is_some_and(|n| n.eq_ignore_ascii_case(b"logo"))
-        && !match_at(buf, 512, b"ANDROID!")
-        && !match_at(buf, 512, b"VNDRBOOT")
     {
         return ImageFormat::MtkLogo;
     }
     if match_at(buf, 0, &[0x55, 0xaa, 0x5a, 0xa5]) {
         return ImageFormat::UpdateApp;
+    }
+
+    if buf.starts_with(b"SPLASH!!") || match_at(buf, 1024, b"SPLASH!!") {
+        return ImageFormat::Splash;
     }
 
     // Offset-based signatures
@@ -233,10 +242,6 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
     if match_at(buf, 1080, &[0x53, 0xef]) {
         return ImageFormat::Ext4;
     }
-    // Splash at 1024
-    if match_at(buf, 1024, b"SPLASH!!") {
-        return ImageFormat::Splash;
-    }
     // GPT header at LBA 1 (512 or 4096)
     if match_at(buf, 0x200, b"EFI PART") || match_at(buf, 0x1000, b"EFI PART") {
         return ImageFormat::Gpt;
@@ -261,6 +266,14 @@ pub fn detect_bytes_format(buf: &[u8]) -> ImageFormat {
 }
 
 pub fn detect_file_format(path: &Path) -> CkResult<ImageFormat> {
+    detect_format(path)
+}
+
+pub fn detect_format(path: &Path) -> CkResult<ImageFormat> {
+    detect_format_with_name(path, None)
+}
+
+pub fn detect_format_with_name(path: &Path, file_name_hint: Option<&str>) -> CkResult<ImageFormat> {
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 20480];
     let n = file.read(&mut buf)?;
@@ -272,7 +285,12 @@ pub fn detect_file_format(path: &Path) -> CkResult<ImageFormat> {
     }
 
     // Extension fallbacks for headerless formats like raw brotli (.br)
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+    if let Some(ext) = file_name_hint
+        .map(Path::new)
+        .and_then(Path::extension)
+        .or_else(|| path.extension())
+        .and_then(|s| s.to_str())
+    {
         if ext.eq_ignore_ascii_case("br") {
             return Ok(ImageFormat::Brotli);
         }
@@ -283,6 +301,35 @@ pub fn detect_file_format(path: &Path) -> CkResult<ImageFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_parser_magics_and_hint_after_magic() {
+        for magic in [
+            b"(\x05\x00\x0041%\x80",
+            b"\x18\x05\x00\x002yDP",
+            b"(\x05\x00\x00$8\"%",
+        ] {
+            assert_eq!(detect_bytes_format(magic), ImageFormat::Kdz);
+        }
+        for offset in [0, 1024] {
+            let mut data = vec![0; offset];
+            data.extend_from_slice(b"SPLASH!!");
+            assert_eq!(detect_bytes_format(&data), ImageFormat::Splash);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("42");
+        std::fs::write(&path, b"raw").unwrap();
+        assert_eq!(detect_format(&path).unwrap(), ImageFormat::Unknown);
+        assert_eq!(
+            detect_format_with_name(&path, Some("x.BR")).unwrap(),
+            ImageFormat::Brotli
+        );
+        std::fs::write(&path, b"!MPK").unwrap();
+        assert_eq!(
+            detect_format_with_name(&path, Some("x.br")).unwrap(),
+            ImageFormat::Mpk
+        );
+    }
 
     #[test]
     fn detects_key_android_formats() {
@@ -334,10 +381,12 @@ mod tests {
         mtk_boot[0..4].copy_from_slice(&[0x88, 0x16, 0x88, 0x58]);
         mtk_boot[8..15].copy_from_slice(b"BOOTIMG");
         mtk_boot[512..520].copy_from_slice(b"ANDROID!");
-        assert_ne!(detect_bytes_format(&mtk_boot), ImageFormat::MtkLogo);
+        assert_eq!(detect_bytes_format(&mtk_boot), ImageFormat::Boot);
 
         // Even if an MTK outer header had a "logo"-prefixed name, an ANDROID! payload at 512 is not MtkLogo.
         mtk_boot[8..12].copy_from_slice(b"logo");
-        assert_ne!(detect_bytes_format(&mtk_boot), ImageFormat::MtkLogo);
+        assert_eq!(detect_bytes_format(&mtk_boot), ImageFormat::Boot);
+        mtk_boot[512..520].copy_from_slice(b"VNDRBOOT");
+        assert_eq!(detect_bytes_format(&mtk_boot), ImageFormat::VendorBoot);
     }
 }
