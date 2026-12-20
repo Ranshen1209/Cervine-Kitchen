@@ -22,9 +22,9 @@ jobs:
     name: Build Windows (x64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -70,7 +70,7 @@ jobs:
           print(f'Created {archive} ({archive.stat().st_size} bytes)')
           "
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: release-staging/*
@@ -78,11 +78,11 @@ jobs:
 
   build-macos:
     name: Build macOS (arm64)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -116,7 +116,7 @@ jobs:
           fi
           ls -lh release-staging/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: release-staging/*
@@ -126,7 +126,7 @@ jobs:
     name: Build Android (arm64-v8a)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -136,7 +136,7 @@ jobs:
         with:
           key: release-android-ffi
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -159,9 +159,7 @@ jobs:
       - name: Build Rust UniFFI arm64-v8a library and Kotlin bindings
         run: python3 scripts/build_android_ffi.py
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-home-cache-cleanup: true
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Decode optional release signing keystore
         shell: bash
@@ -198,7 +196,7 @@ jobs:
           cp "$APK" "release-staging/Cervine-Kitchen-Android-arm64-${RELEASE_TAG}.apk"
           ls -lh release-staging/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: release-staging/*
@@ -210,7 +208,7 @@ jobs:
     needs: [build-windows, build-macos, build-android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -223,7 +221,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: release-assets/*
