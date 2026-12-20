@@ -1,0 +1,24 @@
+[package]
+name = "ck-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+brotli.workspace = true
+zstd.workspace = true
+lz4_flex.workspace = true
+flate2.workspace = true
+bzip2.workspace = true
+lzma-rust2.workspace = true
+walkdir.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

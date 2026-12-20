@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108">
+  <title>Cervine Kitchen</title>
+  <defs>
+    <linearGradient id="cv-warm-graphite-bg" gradientUnits="userSpaceOnUse" x1="35.5" y1="3.3" x2="72.5" y2="104.7">
+      <stop offset="0%" stop-color="#64615E" />
+      <stop offset="100%" stop-color="#474443" />
+    </linearGradient>
+    <radialGradient id="cv-warm-graphite-sheen" gradientUnits="userSpaceOnUse" cx="54" cy="24" r="62">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect x="0" y="0" width="108" height="108" rx="24" fill="url(#cv-warm-graphite-bg)" />
+  <rect x="0" y="0" width="108" height="108" rx="24" fill="url(#cv-warm-graphite-sheen)" />
+  <g transform="translate(-1.68 0.30) scale(1.16)" opacity="0.08">
+    <path fill="none" stroke="#000000" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M48 38C36 34 29 25 29 17M35 31C33 26 34 20 37 14M31.3 24.3C27 24 24 23 22 22" />
+    <path fill="none" stroke="#000000" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M49 38C57 35 62 29 63 23M59 31C63 30 67 27 69 23M62 26C58 25 56 22 56 18" />
+    <path fill="#000000" d="M29 78C26 68 28 55 35 46C38.2 41.2 42.04 38.32 46.52 37.872C47.64 37.76 48.8 37.48 50 37.2C53 36.5 56 36.5 59 39L70 35.5C72 34.9 74 35.8 73.6 38.1C73 41 70.6 42.9 66.8 44.5L61.1 47C56.5 49.6 53.5 53.7 54.1 58.7C55.1 65.3 60.4 68.4 65.7 70.1Q67.7 70.9 66 72.2C57.7 78.1 42 83 29 78Z" />
+    <path fill="#000000" d="M47 40C41.3 33.8 34 32.1 29.2 34C33.2 39.4 39.8 42.4 47 40Z" />
+  </g>
+  <g transform="translate(-1.68 -1.10) scale(1.16)">
+    <path fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M48 38C36 34 29 25 29 17M35 31C33 26 34 20 37 14M31.3 24.3C27 24 24 23 22 22" />
+    <path fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M49 38C57 35 62 29 63 23M59 31C63 30 67 27 69 23M62 26C58 25 56 22 56 18" />
+    <path fill="#FFFFFF" d="M29 78C26 68 28 55 35 46C38.2 41.2 42.04 38.32 46.52 37.872C47.64 37.76 48.8 37.48 50 37.2C53 36.5 56 36.5 59 39L70 35.5C72 34.9 74 35.8 73.6 38.1C73 41 70.6 42.9 66.8 44.5L61.1 47C56.5 49.6 53.5 53.7 54.1 58.7C55.1 65.3 60.4 68.4 65.7 70.1Q67.7 70.9 66 72.2C57.7 78.1 42 83 29 78Z" />
+    <path fill="#FFFFFF" d="M47 40C41.3 33.8 34 32.1 29.2 34C33.2 39.4 39.8 42.4 47 40Z" />
+  </g>
+</svg>

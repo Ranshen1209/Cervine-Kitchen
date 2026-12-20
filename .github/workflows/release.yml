@@ -1,0 +1,229 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Version tag (e.g. v0.2.0)'
+        required: false
+        default: 'v0.2.0'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build frontend assets
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build release binaries
+        run: cargo build --release --features ck-desktop/embed-ui -p ck-desktop -p ck-cli
+
+      - name: Verify CLI binary
+        run: |
+          .\target\release\cervine-kitchen-cli.exe --version
+          .\target\release\cervine-kitchen-cli.exe toolchains
+
+      - name: Package Windows release archive
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          python -X utf8 -c "
+          import os, zipfile
+          from pathlib import Path
+          tag = os.environ['RELEASE_TAG']
+          out_dir = Path('release-staging')
+          out_dir.mkdir(parents=True, exist_ok=True)
+          archive = out_dir / f'Cervine-Kitchen-Windows-x64-{tag}.zip'
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zf.write('target/release/cervine-kitchen.exe', 'Cervine-Kitchen/cervine-kitchen.exe')
+              zf.write('target/release/cervine-kitchen-cli.exe', 'Cervine-Kitchen/cervine-kitchen-cli.exe')
+              zf.write('README.md', 'Cervine-Kitchen/README.md')
+              zf.write('LICENSE', 'Cervine-Kitchen/LICENSE')
+          print(f'Created {archive} ({archive.stat().st_size} bytes)')
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-staging/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build frontend assets
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build and package macOS app bundle, DMG, and ZIP
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          python3 scripts/package_macos.py --arch arm64 --version "$VERSION"
+          mkdir -p release-staging
+          if [ -f "dist/macos/Cervine-Kitchen-macOS-arm64.dmg" ]; then
+            cp "dist/macos/Cervine-Kitchen-macOS-arm64.dmg" "release-staging/Cervine-Kitchen-macOS-arm64-${RELEASE_TAG}.dmg"
+          fi
+          if [ -f "dist/macos/Cervine-Kitchen-macOS-arm64.zip" ]; then
+            cp "dist/macos/Cervine-Kitchen-macOS-arm64.zip" "release-staging/Cervine-Kitchen-macOS-arm64-${RELEASE_TAG}.zip"
+          fi
+          ls -lh release-staging/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-staging/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-ffi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Ensure Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
+
+      - name: Build Rust UniFFI arm64-v8a library and Kotlin bindings
+        run: python3 scripts/build_android_ffi.py
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Decode optional release signing keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Test and assemble Release APK
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Verify APK 16 KB alignment and signature
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          BUILD_TOOLS="$(find "${ANDROID_HOME}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          mkdir -p release-staging
+          cp "$APK" "release-staging/Cervine-Kitchen-Android-arm64-${RELEASE_TAG}.apk"
+          ls -lh release-staging/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-staging/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum Cervine-Kitchen-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

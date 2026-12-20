@@ -1,0 +1,255 @@
+package dev.cervine.kitchen.ui
+
+import androidx.activity.ComponentActivity
+import androidx.activity.ComponentDialog
+import androidx.navigationevent.NavigationEventDispatcherOwner
+import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
+import dev.cervine.kitchen.MainActivity
+import dev.cervine.kitchen.ui.theme.CervineDarkMode
+import dev.cervine.kitchen.widget.KitchenWidgetUpdater
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Automated P0 regression gate verifying AndroidX / Miuix 0.8.8 window contracts,
+ * dynamic WindowDialog / WindowBottomSheet show bindings, zero emoji / forbidden symbol hygiene,
+ * KitchenButton TextAutoSize, Settings non-ellipsize rule, and Warm Graphite brand assets.
+ */
+class MiuixRuntimeContractTest {
+
+    @Test
+    fun componentActivityAndMainActivityProvideNavigationEventDispatcherOwner() {
+        assertTrue(
+            "ComponentActivity must implement NavigationEventDispatcherOwner (requires activity-compose >= 1.12.x)",
+            NavigationEventDispatcherOwner::class.java.isAssignableFrom(ComponentActivity::class.java),
+        )
+        assertTrue(
+            "MainActivity must inherit NavigationEventDispatcherOwner",
+            NavigationEventDispatcherOwner::class.java.isAssignableFrom(MainActivity::class.java),
+        )
+        assertNotNull(
+            "ComponentActivity must declare initializeViewTreeOwners()",
+            ComponentActivity::class.java.getMethod("initializeViewTreeOwners"),
+        )
+    }
+
+    @Test
+    fun composeDialogWindowProvidesNavigationEventDispatcherOwner() {
+        assertTrue(
+            "ComponentDialog must implement NavigationEventDispatcherOwner so WindowBottomSheet and WindowDialog never crash",
+            NavigationEventDispatcherOwner::class.java.isAssignableFrom(ComponentDialog::class.java),
+        )
+        assertNotNull(
+            "ComponentDialog must declare initializeViewTreeOwners()",
+            ComponentDialog::class.java.getMethod("initializeViewTreeOwners"),
+        )
+        val dialogWrapperClass = Class.forName("androidx.compose.ui.window.DialogWrapper")
+        assertTrue(
+            "Compose DialogWrapper must extend ComponentDialog to inherit NavigationEventDispatcherOwner",
+            ComponentDialog::class.java.isAssignableFrom(dialogWrapperClass),
+        )
+        assertTrue(
+            "Compose DialogWrapper must satisfy NavigationEventDispatcherOwner",
+            NavigationEventDispatcherOwner::class.java.isAssignableFrom(dialogWrapperClass),
+        )
+    }
+
+    @Test
+    fun navigationEventAndMiuixEntryPointsResolveOnClasspath() {
+        assertNotNull(LocalNavigationEventDispatcherOwner)
+        assertNotNull(Class.forName("androidx.navigationevent.ViewTreeNavigationEventDispatcherOwner"))
+        val requiredMiuixClasses = listOf(
+            "top.yukonga.miuix.kmp.extra.WindowBottomSheetKt",
+            "top.yukonga.miuix.kmp.extra.WindowDialogKt",
+            "top.yukonga.miuix.kmp.extra.BottomSheetContentLayoutKt",
+            "top.yukonga.miuix.kmp.extra.DialogContentLayoutKt",
+            "top.yukonga.miuix.kmp.basic.SwitchKt",
+            "top.yukonga.miuix.kmp.basic.ButtonKt",
+            "top.yukonga.miuix.kmp.theme.MiuixThemeKt",
+        )
+        for (fqcn in requiredMiuixClasses) {
+            assertNotNull("Missing required Miuix class $fqcn", Class.forName(fqcn))
+        }
+    }
+
+    @Test
+    fun miuixWindowsAlwaysDriveShowDynamically() {
+        val srcRoot = resolveAppMainDir("java")
+        val violations = mutableListOf<String>()
+        val hardcodedShow = Regex(
+            """Window(?:Dialog|BottomSheet)\s*\([^)]*\bshow\s*=\s*true\b""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+        srcRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+            val content = file.readText(Charsets.UTF_8)
+            if (hardcodedShow.containsMatchIn(content)) {
+                violations += file.relativeTo(srcRoot).path
+            }
+        }
+        assertTrue(
+            "Miuix WindowDialog/WindowBottomSheet must bind dynamic `show` state (never hardcoded `show = true`): $violations",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun sourceTreeContainsZeroEmojiOrForbiddenSymbols() {
+        val srcRoot = resolveAppMainDir("java")
+        val violations = mutableListOf<String>()
+        srcRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+            val content = file.readText(Charsets.UTF_8)
+            var idx = 0
+            while (idx < content.length) {
+                val cp = content.codePointAt(idx)
+                val forbidden = cp in 0x1F000..0x1FFFF ||
+                    cp in 0x2600..0x27BF ||
+                    cp == 0xFE0F ||
+                    cp == 0x200D ||
+                    cp == 0x300C || cp == 0x300D ||
+                    cp == 0x300E || cp == 0x300F ||
+                    cp == 0x3010 || cp == 0x3011
+                if (forbidden) {
+                    violations += "${file.relativeTo(srcRoot).path}:U+${cp.toString(16).uppercase()}"
+                    break
+                }
+                idx += Character.charCount(cp)
+            }
+        }
+        assertTrue(
+            "Kotlin sources must contain zero emoji or forbidden decorative symbols: $violations",
+            violations.isEmpty(),
+        )
+    }
+
+    @Test
+    fun kitchenButtonUsesTextAutoSizeAndSettingsNeverEllipsizesDetails() {
+        val componentsSrc = File(
+            resolveAppMainDir("java"),
+            "dev/cervine/kitchen/ui/components/KitchenComponents.kt",
+        ).readText(Charsets.UTF_8)
+        val buttonBlock = componentsSrc
+            .substringAfter("fun KitchenButton(")
+            .substringBefore("fun KitchenIconButton(")
+        assertTrue(
+            "KitchenButton must use TextAutoSize.StepBased so compact labels never clip",
+            buttonBlock.contains("TextAutoSize.StepBased"),
+        )
+
+        val settingsSrc = File(
+            resolveAppMainDir("java"),
+            "dev/cervine/kitchen/ui/screens/SettingsTabScreen.kt",
+        ).readText(Charsets.UTF_8)
+        assertTrue(
+            "SettingsTabScreen must not truncate technical paths or detail values with TextOverflow.Ellipsis",
+            !settingsSrc.contains("TextOverflow.Ellipsis"),
+        )
+    }
+
+    @Test
+    fun displayFontAndWarmGraphiteLauncherAssetsExist() {
+        val fontFile = File(resolveAppMainDir("assets"), "fonts/google_sans_flex_display.ttf")
+        assertTrue("Display font asset missing: ${fontFile.absolutePath}", fontFile.isFile)
+        assertTrue("Display font asset unexpectedly small: ${fontFile.length()}", fontFile.length() > 10_000L)
+
+        val launcherBg = File(resolveAppMainDir("res"), "drawable/ic_launcher_background.xml")
+        assertTrue("Launcher background drawable missing: ${launcherBg.absolutePath}", launcherBg.isFile)
+        val xml = launcherBg.readText(Charsets.UTF_8)
+        assertTrue("Launcher background must contain Warm Graphite start #64615E", xml.contains("#64615E", ignoreCase = true))
+        assertTrue("Launcher background must contain Warm Graphite end #474443", xml.contains("#474443", ignoreCase = true))
+    }
+
+    @Test
+    fun widgetsUseImageTintListNeverSetColorFilterAndCoverAllViews() {
+        val updaterFile = File(resolveAppMainDir("java"), "dev/cervine/kitchen/widget/KitchenWidgetUpdater.kt")
+        val updaterSrc = updaterFile.readText(Charsets.UTF_8)
+
+        assertTrue(
+            "RemoteViews must use setImageTintList (never setColorFilter, which is ignored by GradientDrawable android:tint)",
+            !updaterSrc.contains("\"setColorFilter\""),
+        )
+        assertTrue(
+            "KitchenWidgetUpdater must apply API 31+ dual ColorStateList via setImageTintList",
+            updaterSrc.contains("\"setImageTintList\""),
+        )
+        assertTrue(
+            "KitchenWidgetUpdater must apply API 31+ dual ColorStateList via setTextColor",
+            updaterSrc.contains("\"setTextColor\""),
+        )
+
+        val layoutDir = File(resolveAppMainDir("res"), "layout")
+        val idPattern = Regex("""<(ImageView|TextView)\b[^>]*android:id="@\+id/(w_[a-z0-9_]+)"""", RegexOption.DOT_MATCHES_ALL)
+        val missing = mutableListOf<String>()
+        for (layoutName in listOf("widget_kitchen_quick_2x1.xml", "widget_kitchen_workbench_4x2.xml")) {
+            val xml = File(layoutDir, layoutName).readText(Charsets.UTF_8)
+            for (match in idPattern.findAll(xml)) {
+                val tag = match.groupValues[1]
+                val viewId = match.groupValues[2]
+                val expectedHelper = if (tag == "ImageView") "applyDualImg" else "applyDualText"
+                val callRegex = Regex("""$expectedHelper\s*\(\s*R\.id\.$viewId\b""")
+                if (!callRegex.containsMatchIn(updaterSrc)) {
+                    missing += "$layoutName:$tag:$viewId (expected $expectedHelper)"
+                }
+            }
+        }
+        assertTrue(
+            "Every widget ImageView/TextView must be dynamically themed via applyDualImg/applyDualText: $missing",
+            missing.isEmpty(),
+        )
+    }
+
+    @Test
+    fun widgetDarkModeColorPairRespectsSystemLightAndDark() {
+        val light = 0xFFF8F6F3.toInt()
+        val dark = 0xFF171615.toInt()
+        assertEquals(light to dark, KitchenWidgetUpdater.resolveColorPair(CervineDarkMode.SYSTEM, light, dark))
+        assertEquals(light to light, KitchenWidgetUpdater.resolveColorPair(CervineDarkMode.LIGHT, light, dark))
+        assertEquals(dark to dark, KitchenWidgetUpdater.resolveColorPair(CervineDarkMode.DARK, light, dark))
+    }
+
+    @Test
+    fun widgetReceiversDoNotTriggerHyperOsCloudStoreBlock() {
+        val manifest = File(resolveAppMainDir("res").parentFile, "AndroidManifest.xml").readText(Charsets.UTF_8)
+        for (receiver in listOf(".widget.KitchenQuickActionsWidgetProvider", ".widget.KitchenWorkbenchWidgetProvider")) {
+            val blockMatch = Regex(
+                """<receiver[^>]*android:name="${Regex.escape(receiver)}"[\s\S]*?</receiver>""",
+            ).find(manifest)
+            assertNotNull("Missing widget receiver $receiver in AndroidManifest.xml", blockMatch)
+            val block = blockMatch!!.value
+            assertTrue(
+                "$receiver must not declare miuiWidget=true without ROM PersonalAssistant registration (triggers HyperOS cloud store block)",
+                !block.contains("""android:name="miuiWidget""""),
+            )
+        }
+    }
+
+    @Test
+    fun quickSettingsTilesAreDeclaredWithPermission() {
+        val manifest = File(resolveAppMainDir("res").parentFile, "AndroidManifest.xml").readText(Charsets.UTF_8)
+        for (service in listOf(".tile.QuickImportTileService", ".tile.QuickToolsTileService")) {
+            val blockMatch = Regex(
+                """<service[^>]*android:name="${Regex.escape(service)}"[\s\S]*?</service>""",
+            ).find(manifest)
+            assertNotNull("Missing Quick Settings tile service $service in AndroidManifest.xml", blockMatch)
+            val block = blockMatch!!.value
+            assertTrue(
+                "$service must declare android.permission.BIND_QUICK_SETTINGS_TILE",
+                block.contains("""android:permission="android.permission.BIND_QUICK_SETTINGS_TILE""""),
+            )
+            assertTrue(
+                "$service must declare android.service.quicksettings.action.QS_TILE intent-filter",
+                block.contains("""android:name="android.service.quicksettings.action.QS_TILE""""),
+            )
+        }
+    }
+
+    private fun resolveAppMainDir(subDir: String): File {
+        val direct = File("src/main/$subDir")
+        if (direct.isDirectory) return direct
+        val fromRoot = File("app/src/main/$subDir")
+        if (fromRoot.isDirectory) return fromRoot
+        throw AssertionError("Could not locate app src/main/$subDir from ${File("").absolutePath}")
+    }
+}

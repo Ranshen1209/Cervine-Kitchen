@@ -1,0 +1,30 @@
+[package]
+name = "ck-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ck-common.workspace = true
+ck-storage.workspace = true
+ck-ota.workspace = true
+ck-fs.workspace = true
+ck-media.workspace = true
+ck-oem.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

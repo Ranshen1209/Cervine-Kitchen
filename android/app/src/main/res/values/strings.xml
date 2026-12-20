@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cervine Kitchen</string>
+    <string name="widget_quick_label">Cervine Kitchen 快捷条</string>
+    <string name="widget_quick_desc">桌面一键导入固件镜像或快速进入工程工具箱</string>
+    <string name="widget_workbench_label">Cervine Kitchen 工作台</string>
+    <string name="widget_workbench_desc">实时展示活动工程、任务进度与导入/打包/工具快捷入口</string>
+    <string name="tile_quick_import_label">导入固件</string>
+    <string name="tile_quick_tools_label">工程工具</string>
+    <string name="shortcut_import_short">导入固件</string>
+    <string name="shortcut_import_long">导入 ROM 镜像或固件包至工作区</string>
+    <string name="shortcut_tools_short">工具箱</string>
+    <string name="shortcut_tools_long">打开镜像检测、转换与维护工具</string>
+</resources>

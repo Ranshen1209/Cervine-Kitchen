@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="import_firmware"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_import"
+        android:shortcutShortLabel="@string/shortcut_import_short"
+        android:shortcutLongLabel="@string/shortcut_import_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.cervine.kitchen"
+            android:targetClass="dev.cervine.kitchen.MainActivity">
+            <extra android:name="extra_initial_tab" android:value="0" />
+            <extra android:name="extra_quick_action" android:value="import_firmware" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="open_tools"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_tools"
+        android:shortcutShortLabel="@string/shortcut_tools_short"
+        android:shortcutLongLabel="@string/shortcut_tools_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="dev.cervine.kitchen"
+            android:targetClass="dev.cervine.kitchen.MainActivity">
+            <extra android:name="extra_initial_tab" android:value="2" />
+            <extra android:name="extra_quick_action" android:value="open_tools" />
+        </intent>
+    </shortcut>
+</shortcuts>

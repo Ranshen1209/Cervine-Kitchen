@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN" data-palette="Cervine" data-scheme="light" data-material="acrylic" data-backdrop="drift">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#e7efec" />
+    <meta name="description" content="Cervine Kitchen ROM engineering workbench" />
+    <title>Cervine Kitchen</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var root = document.documentElement;
+        var prefs = {};
+        try {
+          prefs = JSON.parse(localStorage.getItem('cervine.kitchen.theme.v1') || '{}') || {};
+        } catch (e) {
+          prefs = {};
+        }
+        var palettes = ['Cervine', 'River', 'Azure', 'Indigo', 'Glacier', 'Lilac', 'Amber', 'Obsidian'];
+        var scheme = prefs.scheme === 'light' || prefs.scheme === 'dark' ? prefs.scheme : 'system';
+        var dark = scheme === 'dark' || (scheme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        root.setAttribute('data-palette', palettes.indexOf(prefs.palette) >= 0 ? prefs.palette : 'Cervine');
+        root.setAttribute('data-scheme', dark ? 'dark' : 'light');
+        root.setAttribute('data-material', prefs.material === 'mica' || prefs.material === 'crystal' ? prefs.material : 'acrylic');
+        root.setAttribute('data-backdrop', prefs.backdrop === 'static' ? 'static' : 'drift');
+      })();
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>Cervine Kitchen 需要启用 JavaScript 才能运行。</noscript>
+  </body>
+</html>

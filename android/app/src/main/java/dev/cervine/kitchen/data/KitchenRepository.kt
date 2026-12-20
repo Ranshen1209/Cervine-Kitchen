@@ -1,0 +1,1332 @@
+package dev.cervine.kitchen.data
+
+import android.content.Context
+import android.net.Uri
+import dev.cervine.kitchen.service.KitchenForegroundService
+import dev.cervine.kitchen.service.KitchenNotifications
+import dev.cervine.kitchen.tile.KitchenTileHelper
+import dev.cervine.kitchen.ui.components.formatBytes
+import dev.cervine.kitchen.ui.theme.KitchenAppearanceConfig
+import dev.cervine.kitchen.widget.KitchenWidgetUpdater
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import uniffi.ck_android_ffi.FfiException
+import uniffi.ck_android_ffi.FfiProgressCallback
+import uniffi.ck_android_ffi.KitchenBridge
+
+class KitchenRepository(
+    context: Context,
+) : KitchenActions {
+    private val appContext: Context = context.applicationContext
+    private val prefs = KitchenPrefs(appContext)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bridgeMutex = Mutex()
+    @Volatile
+    private var bridge: KitchenBridge? = null
+
+    private val activeTaskLock = AtomicBoolean(false)
+    @Volatile
+    private var currentTaskId: String? = null
+    private val currentTaskCanceled = AtomicBoolean(false)
+    private val apkScanLock = AtomicBoolean(false)
+
+    private val logLock = Any()
+    private val logBuffer = ArrayDeque<KitchenLogEntry>(MAX_LOG_ENTRIES)
+    private val logIdSeq = AtomicLong(1L)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private val workDir: File
+        get() = File(appContext.filesDir, "work")
+
+    private val configFile: File
+        get() = File(appContext.filesDir, "config/settings.json")
+
+    private val toolsOutDir: File
+        get() = File(workDir, "_tools_out")
+
+    private val _uiState = MutableStateFlow(
+        KitchenUiState(
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            effectiveThreads = KitchenPrefs.recommendedAutoThreads(),
+            appearance = prefs.loadAppearance(),
+        ),
+    )
+    override val uiState: StateFlow<KitchenUiState> = _uiState.asStateFlow()
+
+    private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    override val toasts: SharedFlow<String> = _toasts.asSharedFlow()
+
+    private val _widgetPinnedCounter = MutableStateFlow(0)
+    val widgetPinnedCounter: StateFlow<Int> = _widgetPinnedCounter.asStateFlow()
+
+    @Volatile
+    private var lastExternalSyncMs: Long = 0L
+
+    fun notifyWidgetPinned(label: String) {
+        _widgetPinnedCounter.update { it + 1 }
+        emitToast("已将“$label”添加到桌面")
+        syncWidgetsAndTiles(force = true)
+    }
+
+    private fun saveCurrentWidgetSnapshot(state: KitchenUiState) {
+        val device = state.projectDetail?.device
+        val deviceName = device?.marketName?.takeIf { it.isNotBlank() }
+            ?: device?.model?.takeIf { it.isNotBlank() }
+            ?: device?.device?.takeIf { it.isNotBlank() }
+            ?: ""
+        prefs.saveWidgetSnapshot(
+            WidgetSnapshot(
+                activeProject = state.activeProject.orEmpty(),
+                deviceName = deviceName,
+                partitionCount = state.partitions.size,
+                outputCount = state.outputFiles.size,
+                availableBytes = state.storage.availableBytes,
+                usedBytes = state.storage.usedBytes,
+            ),
+        )
+    }
+
+    private fun syncWidgetsAndTiles(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastExternalSyncMs < WIDGET_SYNC_THROTTLE_MS) return
+        lastExternalSyncMs = now
+        runCatching { KitchenWidgetUpdater.refreshAll(appContext) }
+        runCatching { KitchenTileHelper.requestSync(appContext) }
+    }
+
+    fun initialize() {
+        scope.launch {
+            try {
+                ensureBridge()
+                refreshAllInternal(silent = true)
+            } catch (t: Throwable) {
+                appendLog("error", "引擎初始化失败: ${formatError(t)}")
+            }
+        }
+    }
+
+    fun shutdown() {
+        cancelActiveTask()
+        runCatching { bridge?.close() }
+        bridge = null
+        scope.cancel()
+    }
+
+    private suspend fun ensureBridge(): KitchenBridge {
+        bridge?.let { return it }
+        return bridgeMutex.withLock {
+            bridge?.let { return@withLock it }
+            try {
+                workDir.mkdirs()
+                configFile.parentFile?.mkdirs()
+                val configuredThreads = prefs.loadMaxThreads().toUInt()
+                val created = KitchenBridge(
+                    workRoot = workDir.absolutePath,
+                    configPath = configFile.absolutePath,
+                    maxThreads = configuredThreads,
+                )
+                bridge = created
+                val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+                val version = created.engineVersion()
+                val effective = created.effectiveThreads().toInt()
+                _uiState.update {
+                    it.copy(
+                        initialized = true,
+                        initError = null,
+                        engineVersion = version,
+                        cpuCores = cores,
+                        effectiveThreads = effective,
+                    )
+                }
+                appendLog("info", "Cervine Kitchen 引擎已就绪 v$version (核心 $cores / 并发 $effective)")
+                created
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                _uiState.update {
+                    it.copy(
+                        initialized = false,
+                        initError = msg,
+                    )
+                }
+                throw t
+            }
+        }
+    }
+
+    override fun emitToast(message: String) {
+        if (message.isNotBlank()) {
+            _toasts.tryEmit(message)
+        }
+    }
+
+    override fun clearLogs() {
+        synchronized(logLock) {
+            logBuffer.clear()
+        }
+        _uiState.update { it.copy(logs = emptyList()) }
+    }
+
+    override fun updateAppearance(transform: (KitchenAppearanceConfig) -> KitchenAppearanceConfig) {
+        var prev: KitchenAppearanceConfig? = null
+        var updated: KitchenAppearanceConfig? = null
+        _uiState.update { state ->
+            prev = state.appearance
+            val next = transform(state.appearance)
+            updated = next
+            state.copy(appearance = next)
+        }
+        updated?.let { next ->
+            prefs.saveAppearance(next)
+            val old = prev
+            if (old == null ||
+                next.themeId != old.themeId ||
+                next.darkMode != old.darkMode ||
+                next.syncWidgets != old.syncWidgets
+            ) {
+                syncWidgetsAndTiles(force = true)
+            }
+        }
+    }
+
+    override fun refreshAll(silent: Boolean) {
+        scope.launch {
+            refreshAllInternal(silent)
+        }
+    }
+
+    private suspend fun refreshAllInternal(silent: Boolean) {
+        if (!silent) {
+            _uiState.update { it.copy(refreshing = true) }
+        }
+        try {
+            val b = ensureBridge()
+            val settings = runCatching {
+                json.decodeFromString<KitchenEngineSettings>(b.getSettingsJson())
+            }.getOrDefault(_uiState.value.settings)
+            val storage = runCatching {
+                json.decodeFromString<WorkspaceStorageStats>(b.workspaceStorageStatsJson())
+            }.getOrDefault(_uiState.value.storage)
+            val toolchains = runCatching {
+                json.decodeFromString<List<ToolStatusDto>>(b.listToolchainsJson())
+            }.getOrDefault(_uiState.value.toolchains)
+            val projectsDto = runCatching {
+                json.decodeFromString<ProjectsListDto>(b.listProjectsJson())
+            }.getOrDefault(ProjectsListDto())
+
+            val validProjects = projectsDto.projects.filterNot { it.name == "_tools_out" }
+            val resolvedActive = projectsDto.activeProject
+                ?.takeIf { name -> validProjects.any { it.name == name } }
+                ?: validProjects.firstOrNull()?.name
+
+            val projectDetail = if (resolvedActive != null) {
+                runCatching {
+                    json.decodeFromString<ProjectDetailSummaryDto>(
+                        b.getProjectSummaryJson(resolvedActive),
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            val partitions = if (resolvedActive != null) {
+                runCatching {
+                    json.decodeFromString<List<PartitionEntryDto>>(
+                        b.listPartitionsJson(resolvedActive),
+                    )
+                }.getOrDefault(projectDetail?.partitions.orEmpty())
+            } else {
+                emptyList()
+            }
+            val outputFiles = if (resolvedActive != null) {
+                runCatching {
+                    json.decodeFromString<List<OutputFileEntryDto>>(
+                        b.listOutputFilesJson(resolvedActive),
+                    )
+                }.getOrDefault(emptyList())
+            } else {
+                listToolsOutEntries()
+            }
+            val effectiveThreads = runCatching { b.effectiveThreads().toInt() }
+                .getOrDefault(_uiState.value.effectiveThreads)
+
+            _uiState.update { state ->
+                val projectChanged = state.activeProject != resolvedActive
+                state.copy(
+                    initialized = true,
+                    initError = null,
+                    effectiveThreads = effectiveThreads,
+                    settings = settings,
+                    storage = storage,
+                    toolchains = toolchains,
+                    projects = validProjects,
+                    activeProject = resolvedActive,
+                    projectDetail = projectDetail,
+                    partitions = partitions,
+                    outputFiles = outputFiles,
+                    apks = if (projectChanged) emptyList() else state.apks,
+                    apkBackupCount = if (projectChanged) 0 else state.apkBackupCount,
+                    refreshing = false,
+                )
+            }
+            saveCurrentWidgetSnapshot(_uiState.value)
+            syncWidgetsAndTiles(force = true)
+        } catch (t: Throwable) {
+            _uiState.update { it.copy(refreshing = false) }
+            if (!silent) {
+                val msg = formatError(t)
+                appendLog("error", "刷新工作区失败: $msg")
+                emitToast("刷新失败: $msg")
+            }
+        }
+    }
+
+    private fun listToolsOutEntries(): List<OutputFileEntryDto> {
+        val dir = toolsOutDir
+        if (!dir.isDirectory) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith('.') }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { file ->
+                OutputFileEntryDto(
+                    name = file.name,
+                    absPath = file.absolutePath,
+                    relPath = "_tools_out/${file.name}",
+                    sizeBytes = file.length(),
+                    modifiedEpochSec = file.lastModified() / 1000L,
+                )
+            }
+            .orEmpty()
+    }
+
+    override fun setThreadLimit(threads: Int) {
+        scope.launch {
+            try {
+                val clamped = threads.coerceIn(0, KitchenPrefs.MAX_THREAD_CAP)
+                prefs.saveMaxThreads(clamped)
+                val b = ensureBridge()
+                val effective = b.setThreadLimit(clamped.toUInt()).toInt()
+                val settings = runCatching {
+                    json.decodeFromString<KitchenEngineSettings>(b.getSettingsJson())
+                }.getOrDefault(_uiState.value.settings.copy(threads = effective))
+                _uiState.update {
+                    it.copy(
+                        effectiveThreads = effective,
+                        settings = settings,
+                    )
+                }
+                val label = if (clamped == 0) {
+                    "已设为自动并发 ($effective 线程)"
+                } else {
+                    "并发线程上限已设为 $effective"
+                }
+                appendLog("info", label)
+                emitToast(label)
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "更新并发线程失败: $msg")
+                emitToast("更新线程设置失败: $msg")
+            }
+        }
+    }
+
+    override fun updateEngineSettings(patch: KitchenSettingsPatch) {
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                val updatedJson = b.updateSettingsJson(json.encodeToString(patch))
+                val updated = json.decodeFromString<KitchenEngineSettings>(updatedJson)
+                val effective = b.effectiveThreads().toInt()
+                patch.threads?.let { prefs.saveMaxThreads(it) }
+                _uiState.update {
+                    it.copy(
+                        settings = updated,
+                        effectiveThreads = effective,
+                    )
+                }
+                appendLog("info", "已更新引擎配置")
+                emitToast("引擎设置已保存")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "更新引擎配置失败: $msg")
+                emitToast("保存设置失败: $msg")
+            }
+        }
+    }
+
+    override fun clearTempCache() {
+        scope.launch {
+            try {
+                val freedStage = SafStorageBridge.clearStageCache(appContext)
+                val freedShare = SafStorageBridge.clearStageCache(appContext, "share")
+                val totalFreed = freedStage + freedShare
+                refreshAllInternal(silent = true)
+                val msg = "已清理临时缓存 (${formatBytes(totalFreed)})"
+                appendLog("info", msg)
+                emitToast(msg)
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "清理缓存失败: $msg")
+                emitToast("清理缓存失败: $msg")
+            }
+        }
+    }
+
+    override fun createProject(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            emitToast("请输入工程名称")
+            return
+        }
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                b.createProjectJson(clean)
+                b.selectProject(clean)
+                refreshAllInternal(silent = true)
+                appendLog("info", "已创建并切换到工程: $clean")
+                emitToast("已创建工程 $clean")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "创建工程失败 ($clean): $msg")
+                emitToast("创建工程失败: $msg")
+            }
+        }
+    }
+
+    override fun selectProject(name: String) {
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                b.selectProject(name)
+                refreshAllInternal(silent = true)
+                appendLog("info", "已切换工程: $name")
+                emitToast("已切换至 $name")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "切换工程失败 ($name): $msg")
+                emitToast("切换工程失败: $msg")
+            }
+        }
+    }
+
+    override fun renameProject(oldName: String, newName: String) {
+        val cleanNew = newName.trim()
+        if (cleanNew.isEmpty()) {
+            emitToast("请输入新工程名称")
+            return
+        }
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                b.renameProjectJson(oldName, cleanNew)
+                refreshAllInternal(silent = true)
+                appendLog("info", "工程已重命名: $oldName -> $cleanNew")
+                emitToast("已重命名为 $cleanNew")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "重命名工程失败: $msg")
+                emitToast("重命名失败: $msg")
+            }
+        }
+    }
+
+    override fun deleteProject(name: String) {
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                b.deleteProject(name)
+                refreshAllInternal(silent = true)
+                appendLog("warn", "已删除工程: $name")
+                emitToast("已删除工程 $name")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "删除工程失败 ($name): $msg")
+                emitToast("删除工程失败: $msg")
+            }
+        }
+    }
+
+    override fun importDocumentUri(uri: Uri, autoUnpack: Boolean?) {
+        val displayName = SafStorageBridge.queryDisplayName(appContext, uri)
+        launchLongTask(
+            title = "导入 $displayName",
+            initialStage = "导入文件",
+        ) { taskId, b, canceled, callback, updateProgress ->
+            val project = ensureActiveProjectForImport(b, displayName)
+            updateProgress("导入文件", 0, "正在打开源文件 $displayName...")
+            SafStorageBridge.openReadableSource(
+                context = appContext,
+                uri = uri,
+                isCanceled = { canceled.get() },
+            ) { copied, total ->
+                val pct = if (total > 0L) {
+                    ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                } else {
+                    null
+                }
+                val detail = if (total > 0L) {
+                    "正在暂存到工作区 (${formatBytes(copied)} / ${formatBytes(total)})"
+                } else {
+                    "正在暂存到工作区 (${formatBytes(copied)})"
+                }
+                updateProgress("导入文件", pct, detail)
+            }.use { source ->
+                if (source.isDirectFd) {
+                    appendLog("info", "直读 SAF 源文件: ${source.displayName}")
+                } else {
+                    appendLog("info", "已暂存 SAF 源文件: ${source.displayName}")
+                }
+                updateProgress("解析固件", 0, "正在解析 ${source.displayName}...")
+                val req = ImportRequestDto(
+                    sourcePath = source.path,
+                    sourceName = source.displayName,
+                    autoUnpack = autoUnpack,
+                )
+                val imported = b.importSource(
+                    taskId = taskId,
+                    project = project,
+                    reqJson = json.encodeToString(req),
+                    callback = callback,
+                )
+                "已导入 ${imported.size} 个镜像到 $project"
+            }
+        }
+    }
+
+    override fun exportFileToUri(sourceAbsPath: String, destinationUri: Uri) {
+        val srcFile = File(sourceAbsPath)
+        launchLongTask(
+            title = "导出 ${srcFile.name}",
+            initialStage = "导出文件",
+        ) { _, _, canceled, _, updateProgress ->
+            val written = SafStorageBridge.copyFileToUri(
+                context = appContext,
+                srcFile = srcFile,
+                destUri = destinationUri,
+                isCanceled = { canceled.get() },
+            ) { copied, total ->
+                val pct = if (total > 0L) {
+                    ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                } else {
+                    null
+                }
+                val detail = if (total > 0L) {
+                    "正在写入外部存储 (${formatBytes(copied)} / ${formatBytes(total)})"
+                } else {
+                    "正在写入外部存储 (${formatBytes(copied)})"
+                }
+                updateProgress("导出文件", pct, detail)
+            }
+            "已导出 ${srcFile.name} (${formatBytes(written)})"
+        }
+    }
+
+    override fun unpackPartitions(req: UnpackRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        val label = if (req.partitions.size == 1) {
+            "解包 ${req.partitions.first()}"
+        } else if (req.partitions.isNotEmpty()) {
+            "解包 ${req.partitions.size} 个分区"
+        } else {
+            "解包工程镜像"
+        }
+        launchLongTask(title = label, initialStage = "解包中") { taskId, b, _, callback, _ ->
+            val results = b.unpackPartitions(taskId, project, json.encodeToString(req), callback)
+            "解包完成，共 ${results.size} 个目标"
+        }
+    }
+
+    override fun packPartitions(req: PackRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        val label = if (req.partitions.size == 1) {
+            "打包 ${req.partitions.first()}"
+        } else {
+            "打包 ${req.partitions.size} 个分区"
+        }
+        launchLongTask(title = label, initialStage = "打包中") { taskId, b, _, callback, _ ->
+            val results = b.packPartitions(taskId, project, json.encodeToString(req), callback)
+            "分区打包完成，生成 ${results.size} 个产物"
+        }
+    }
+
+    override fun convertImages(req: ConvertRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        launchLongTask(
+            title = "转换镜像 -> ${req.dstFormat.uppercase()}",
+            initialStage = "转换中",
+        ) { taskId, b, _, callback, _ ->
+            val results = b.convertImages(taskId, project, json.encodeToString(req), callback)
+            "格式转换完成，生成 ${results.size} 个文件"
+        }
+    }
+
+    override fun packSuper(req: PackSuperRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        launchLongTask(
+            title = "构建 Super 镜像",
+            initialStage = "构建 Super",
+        ) { taskId, b, _, callback, _ ->
+            b.packSuper(taskId, project, json.encodeToString(req), callback)
+            "Super 动态分区镜像构建完成"
+        }
+    }
+
+    override fun packRomZip(req: PackZipRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        launchLongTask(
+            title = "打包 ROM 刷机包",
+            initialStage = "打包 ZIP",
+        ) { taskId, b, _, callback, _ ->
+            val outPath = b.packRomZip(taskId, project, json.encodeToString(req), callback)
+            "刷机包生成完成: ${File(outPath).name}"
+        }
+    }
+
+    override fun patchMetadata(req: PatchMetadataRequestDto) {
+        val project = requireActiveProjectOrToast() ?: return
+        launchLongTask(
+            title = "修补分区元数据",
+            initialStage = "修补中",
+        ) { taskId, b, _, callback, _ ->
+            b.patchMetadata(taskId, project, json.encodeToString(req), callback)
+            "fs_config 与 file_contexts 修补完成"
+        }
+    }
+
+    override fun deletePartition(partName: String) {
+        val project = requireActiveProjectOrToast() ?: return
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                b.deletePartition(project, partName)
+                refreshAllInternal(silent = true)
+                appendLog("warn", "已删除分区: $partName")
+                emitToast("已删除分区 $partName")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "删除分区失败 ($partName): $msg")
+                emitToast("删除分区失败: $msg")
+            }
+        }
+    }
+
+    override fun cancelActiveTask() {
+        val taskId = currentTaskId
+        currentTaskCanceled.set(true)
+        _uiState.update { state ->
+            if (state.activeTask.running) {
+                state.copy(
+                    activeTask = state.activeTask.copy(
+                        canceling = true,
+                        stage = "正在取消",
+                        message = "正在等待底层任务安全中止...",
+                    ),
+                )
+            } else {
+                state
+            }
+        }
+        if (taskId != null) {
+            syncWidgetsAndTiles(force = true)
+            appendLog("warn", "请求取消任务 [$taskId]")
+            emitToast("正在取消任务...")
+            scope.launch {
+                runCatching { bridge?.cancelTask(taskId) }
+            }
+        }
+    }
+
+    override suspend fun inspectPartitionDetails(partName: String): Result<PartitionDetailsDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val project = _uiState.value.activeProject
+                    ?: throw IllegalStateException("请先选择或创建工程")
+                val b = ensureBridge()
+                json.decodeFromString<PartitionDetailsDto>(
+                    b.inspectPartitionDetailsJson(project, partName),
+                )
+            }
+        }
+
+    override suspend fun listDirEntries(relPath: String): Result<List<WorkspaceDirEntryDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val project = _uiState.value.activeProject
+                    ?: throw IllegalStateException("请先选择或创建工程")
+                val b = ensureBridge()
+                json.decodeFromString<List<WorkspaceDirEntryDto>>(
+                    b.listDirEntriesJson(project, relPath),
+                )
+            }
+        }
+
+    override suspend fun readTextFile(relPath: String, maxBytes: Long): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val project = _uiState.value.activeProject
+                    ?: throw IllegalStateException("请先选择或创建工程")
+                val b = ensureBridge()
+                b.readTextFile(project, relPath, maxBytes.coerceAtLeast(1L).toULong())
+            }
+        }
+
+    override suspend fun writeTextFile(relPath: String, content: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val project = _uiState.value.activeProject
+                    ?: throw IllegalStateException("请先选择或创建工程")
+                val b = ensureBridge()
+                b.writeTextFile(project, relPath, content)
+            }
+        }
+
+    override suspend fun deleteWorkspaceEntry(relPath: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val project = _uiState.value.activeProject
+                    ?: throw IllegalStateException("请先选择或创建工程")
+                val b = ensureBridge()
+                b.deleteWorkspaceEntry(project, relPath)
+                refreshAllInternal(silent = true)
+            }
+        }
+
+    override fun scanApks() {
+        val project = requireActiveProjectOrToast() ?: return
+        if (!apkScanLock.compareAndSet(false, true)) {
+            emitToast("正在扫描系统应用，请稍候")
+            return
+        }
+        scope.launch {
+            _uiState.update { it.copy(apkScanning = true) }
+            try {
+                val b = ensureBridge()
+                val scanTaskId = "apk-${UUID.randomUUID().toString().take(8)}"
+                val cb = object : FfiProgressCallback {
+                    override fun onProgress(
+                        stage: String,
+                        current: ULong,
+                        total: ULong,
+                        message: String,
+                    ) {
+                        // Scan progress is lightweight; logs carry key diagnostics.
+                    }
+
+                    override fun onLog(level: String, message: String) {
+                        appendLog(level, message)
+                    }
+                }
+                val res = json.decodeFromString<ApkScanResultDto>(
+                    b.scanApksJson(scanTaskId, project, cb),
+                )
+                _uiState.update {
+                    it.copy(
+                        apks = res.items,
+                        apkBackupCount = res.backupCount,
+                        apkScanning = false,
+                    )
+                }
+                appendLog("info", "APK 扫描完成: ${res.items.size} 个应用，备份 ${res.backupCount} 个")
+                emitToast("扫描到 ${res.items.size} 个系统应用")
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                _uiState.update { it.copy(apkScanning = false) }
+                appendLog("error", "扫描 APK 失败: $msg")
+                emitToast("扫描 APK 失败: $msg")
+            } finally {
+                apkScanLock.set(false)
+            }
+        }
+    }
+
+    override fun removeApks(relPaths: List<String>, backup: Boolean) {
+        val project = requireActiveProjectOrToast() ?: return
+        if (relPaths.isEmpty()) {
+            emitToast("请先选择要精简的应用")
+            return
+        }
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                val res = json.decodeFromString<ApkMutationResultDto>(
+                    b.removeApksJson(project, relPaths, backup),
+                )
+                val removedSet = relPaths.toSet()
+                _uiState.update { state ->
+                    state.copy(
+                        apks = state.apks.filterNot { it.relPath in removedSet },
+                        apkBackupCount = res.backupCount,
+                    )
+                }
+                val suffix = if (backup) "（已备份）" else "（未备份）"
+                val msg = "已精简 ${res.removed} 个系统应用$suffix"
+                appendLog("info", msg)
+                emitToast(msg)
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "精简 APK 失败: $msg")
+                emitToast("精简失败: $msg")
+            }
+        }
+    }
+
+    override fun restoreApks(relPaths: List<String>?) {
+        val project = requireActiveProjectOrToast() ?: return
+        scope.launch {
+            try {
+                val b = ensureBridge()
+                val res = json.decodeFromString<ApkMutationResultDto>(
+                    b.restoreApksJson(project, relPaths),
+                )
+                _uiState.update { it.copy(apkBackupCount = res.backupCount) }
+                val msg = "已恢复 ${res.restored} 个备份应用"
+                appendLog("info", msg)
+                emitToast(msg)
+                if (res.restored > 0) {
+                    scanApks()
+                }
+            } catch (t: Throwable) {
+                val msg = formatError(t)
+                appendLog("error", "恢复 APK 失败: $msg")
+                emitToast("恢复失败: $msg")
+            }
+        }
+    }
+
+    override suspend fun inspectUriFile(
+        uri: Uri,
+        computeSha256: Boolean,
+    ): Result<FileInspectResultDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val b = ensureBridge()
+            SafStorageBridge.openReadableSource(appContext, uri).use { source ->
+                if (source.isDirectFd) {
+                    appendLog("info", "直读检测 SAF 文件: ${source.displayName}")
+                } else {
+                    appendLog("info", "暂存检测 SAF 文件: ${source.displayName}")
+                }
+                val dto = json.decodeFromString<FileInspectResultDto>(
+                    b.inspectFileJson(source.path, computeSha256),
+                )
+                dto.copy(
+                    fileName = source.displayName,
+                    path = if (source.isDirectFd) source.displayName else dto.path,
+                )
+            }
+        }
+    }
+
+    override suspend fun calculateBytes(
+        value: String,
+        unit: String,
+    ): Result<ByteCalcResultDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val b = ensureBridge()
+            json.decodeFromString<ByteCalcResultDto>(b.byteCalcJson(value, unit))
+        }
+    }
+
+    override fun mergeSparseUris(uris: List<Uri>, outputFileName: String) {
+        if (uris.isEmpty()) {
+            emitToast("请先选择至少一个 Sparse 分片镜像")
+            return
+        }
+        val cleanOutName = sanitizeOutputFileName(outputFileName, "super_merged.img")
+        launchLongTask(
+            title = "合并 Sparse ($cleanOutName)",
+            initialStage = "导入分片",
+        ) { taskId, b, canceled, callback, updateProgress ->
+            val sources = mutableListOf<SafReadableSource>()
+            try {
+                // merge_sparse_images sorts multi-chunk inputs by filename (e.g. super.img_sparsechunk.0, .1),
+                // so only use zero-copy /proc/self/fd/<fd> for single-file input and keep staged names when uris.size > 1.
+                val allowDirectFd = uris.size == 1
+                uris.forEachIndexed { idx, uri ->
+                    val name = SafStorageBridge.queryDisplayName(appContext, uri)
+                    updateProgress(
+                        "导入分片",
+                        ((idx.toDouble() / uris.size.toDouble()) * 100.0).toInt().coerceIn(0, 99),
+                        "准备分片 ${idx + 1}/${uris.size}: $name",
+                    )
+                    val source = if (allowDirectFd) {
+                        SafStorageBridge.openReadableSource(
+                            context = appContext,
+                            uri = uri,
+                            isCanceled = { canceled.get() },
+                        )
+                    } else {
+                        val staged = SafStorageBridge.stageUriToTemp(
+                            context = appContext,
+                            uri = uri,
+                            isCanceled = { canceled.get() },
+                        )
+                        SafReadableSource(
+                            path = staged.absolutePath,
+                            displayName = name,
+                            isDirectFd = false,
+                        ) {
+                            SafStorageBridge.deleteStagedFile(appContext, staged)
+                        }
+                    }
+                    if (source.isDirectFd) {
+                        appendLog("info", "直读 SAF 源文件: ${source.displayName}")
+                    }
+                    sources.add(source)
+                }
+                val outDir = resolveToolOutputDir()
+                val outFile = File(outDir, cleanOutName)
+                updateProgress("合并 Sparse", 0, "正在合并 ${sources.size} 个分片...")
+                val resJson = b.mergeSparse(
+                    taskId = taskId,
+                    inputs = sources.map { it.path },
+                    output = outFile.absolutePath,
+                    callback = callback,
+                )
+                val res = json.decodeFromString<SparseMergeResultDto>(resJson)
+                "Sparse 合并完成: ${outFile.name} (${formatBytes(res.mergedBytes)})"
+            } finally {
+                sources.forEach { runCatching { it.close() } }
+            }
+        }
+    }
+
+    override fun trimRawUri(uri: Uri, alignBytes: Long, outputFileName: String) {
+        val displayName = SafStorageBridge.queryDisplayName(appContext, uri)
+        val defaultOut = displayName.substringBeforeLast('.') + "_trimmed.img"
+        val cleanOutName = sanitizeOutputFileName(outputFileName, defaultOut)
+        launchLongTask(
+            title = "裁剪 Raw ($cleanOutName)",
+            initialStage = "导入镜像",
+        ) { taskId, b, canceled, callback, updateProgress ->
+            SafStorageBridge.openReadableSource(
+                context = appContext,
+                uri = uri,
+                isCanceled = { canceled.get() },
+            ) { copied, total ->
+                val pct = if (total > 0L) {
+                    ((copied.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                } else {
+                    null
+                }
+                updateProgress("导入镜像", pct, "正在暂存 $displayName...")
+            }.use { source ->
+                if (source.isDirectFd) {
+                    appendLog("info", "直读 SAF 源文件: ${source.displayName}")
+                }
+                val outDir = resolveToolOutputDir()
+                val outFile = File(outDir, cleanOutName)
+                updateProgress("裁剪 Raw", 0, "正在执行尾部零块裁剪...")
+                val resJson = b.trimRawImage(
+                    taskId = taskId,
+                    input = source.path,
+                    output = outFile.absolutePath,
+                    alignBytes = alignBytes.coerceAtLeast(0L).toULong(),
+                    callback = callback,
+                )
+                val res = json.decodeFromString<TrimRawResultDto>(resJson)
+                "Raw 裁剪完成: ${outFile.name} (${formatBytes(res.oldBytes)} -> ${formatBytes(res.newBytes)})"
+            }
+        }
+    }
+
+    override suspend fun inspectMpkUri(uri: Uri): Result<MpkInspectResultDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val b = ensureBridge()
+                SafStorageBridge.openReadableSource(appContext, uri).use { source ->
+                    if (source.isDirectFd) {
+                        appendLog("info", "直读检测 MPK: ${source.displayName}")
+                    }
+                    json.decodeFromString<MpkInspectResultDto>(
+                        b.inspectMpkJson(source.path),
+                    )
+                }
+            }
+        }
+
+    override suspend fun editFstabUri(
+        uri: Uri,
+        mode: String,
+        dryRun: Boolean,
+    ): Result<FstabEditResultDto> = withContext(Dispatchers.IO) {
+        val readOnly = dryRun || mode.equals("inspect", ignoreCase = true)
+        if (readOnly) {
+            runCatching {
+                val b = ensureBridge()
+                SafStorageBridge.openReadableSource(appContext, uri).use { source ->
+                    json.decodeFromString<FstabEditResultDto>(
+                        b.editFstabJson(source.path, mode, dryRun),
+                    )
+                }
+            }
+        } else {
+            var staged: File? = null
+            try {
+                val b = ensureBridge()
+                staged = SafStorageBridge.stageUriToTemp(appContext, uri)
+                val dto = json.decodeFromString<FstabEditResultDto>(
+                    b.editFstabJson(staged.absolutePath, mode, dryRun),
+                )
+                Result.success(dto)
+            } catch (t: Throwable) {
+                Result.failure(t)
+            } finally {
+                SafStorageBridge.deleteStagedFile(appContext, staged)
+            }
+        }
+    }
+
+    override suspend fun inspectVbmetaUri(uri: Uri): Result<VbmetaInfoDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val b = ensureBridge()
+                SafStorageBridge.openReadableSource(appContext, uri).use { source ->
+                    json.decodeFromString<VbmetaInfoDto>(
+                        b.inspectVbmetaJson(source.path),
+                    )
+                }
+            }
+        }
+
+    override suspend fun patchVbmetaUriToOutput(
+        uri: Uri,
+        flags: Int,
+        outputFileName: String,
+    ): Result<Pair<VbmetaInfoDto, String>> = withContext(Dispatchers.IO) {
+        var destFile: File? = null
+        try {
+            val b = ensureBridge()
+            val cleanName = sanitizeOutputFileName(outputFileName, "vbmeta_patched.img")
+            val outDir = resolveToolOutputDir()
+            val target = File(outDir, cleanName)
+            destFile = target
+            // patchVbmetaFlagsJson mutates target in-place, so streaming directly to output avoids temp staging.
+            SafStorageBridge.copyUriToFile(appContext, uri, target)
+            val info = json.decodeFromString<VbmetaInfoDto>(
+                b.patchVbmetaFlagsJson(target.absolutePath, flags.toUInt()),
+            )
+            refreshAllInternal(silent = true)
+            appendLog("info", "已修补 VBMeta (${target.name}, flags=0x${flags.toString(16)})")
+            Result.success(info to target.absolutePath)
+        } catch (t: Throwable) {
+            runCatching { destFile?.delete() }
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun avcToRules(logText: String): Result<SelinuxAuditResultDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val b = ensureBridge()
+                json.decodeFromString<SelinuxAuditResultDto>(b.avcToRulesJson(logText))
+            }
+        }
+
+    override suspend fun teToCil(teText: String): Result<Te2CilResultDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val b = ensureBridge()
+                json.decodeFromString<Te2CilResultDto>(b.teToCilJson(teText))
+            }
+        }
+
+    private fun launchLongTask(
+        title: String,
+        initialStage: String = "准备中",
+        block: suspend (
+            taskId: String,
+            bridge: KitchenBridge,
+            canceled: AtomicBoolean,
+            callback: FfiProgressCallback,
+            updateProgress: (stage: String, pct: Int?, message: String) -> Unit,
+        ) -> String,
+    ) {
+        if (!activeTaskLock.compareAndSet(false, true)) {
+            emitToast("已有任务正在运行，请等待完成或先取消")
+            return
+        }
+
+        val taskId = "task-${UUID.randomUUID().toString().take(8)}"
+        currentTaskCanceled.set(false)
+        currentTaskId = taskId
+
+        _uiState.update {
+            it.copy(
+                activeTask = ActiveTaskState(
+                    taskId = taskId,
+                    title = title,
+                    stage = initialStage,
+                    message = "准备执行...",
+                    progressPct = null,
+                    running = true,
+                    canceling = false,
+                    lastError = null,
+                ),
+            )
+        }
+        appendLog("info", "启动任务: $title [$taskId]")
+        KitchenForegroundService.start(appContext)
+        syncWidgetsAndTiles(force = true)
+
+        scope.launch {
+            val lastProgressAtMs = AtomicLong(0L)
+            val activeStageRef = arrayOf(initialStage)
+
+            val updateProgress: (String, Int?, String) -> Unit = { stage, pct, message ->
+                val cleanStage = stage.takeIf { it.isNotBlank() && it != taskId }
+                    ?: activeStageRef[0]
+                val stageChanged = cleanStage != activeStageRef[0]
+                activeStageRef[0] = cleanStage
+                val now = System.currentTimeMillis()
+                val prev = lastProgressAtMs.get()
+                val force = stageChanged || pct == null || pct == 0 || pct >= 100
+                if (force || now - prev >= PROGRESS_THROTTLE_MS) {
+                    lastProgressAtMs.set(now)
+                    _uiState.update { state ->
+                        if (state.activeTask.taskId != taskId) return@update state
+                        state.copy(
+                            activeTask = state.activeTask.copy(
+                                stage = if (state.activeTask.canceling) "正在取消" else cleanStage,
+                                message = message.ifBlank { state.activeTask.message },
+                                progressPct = pct?.coerceIn(0, 100),
+                            ),
+                        )
+                    }
+                    syncWidgetsAndTiles(force = false)
+                }
+            }
+
+            val ffiCallback = object : FfiProgressCallback {
+                override fun onProgress(
+                    stage: String,
+                    current: ULong,
+                    total: ULong,
+                    message: String,
+                ) {
+                    val pct = if (total > 0UL) {
+                        ((current.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                    } else {
+                        null
+                    }
+                    updateProgress(stage, pct, message)
+                }
+
+                override fun onLog(level: String, message: String) {
+                    appendLog(level, message)
+                }
+            }
+
+            try {
+                val b = ensureBridge()
+                val summary = block(taskId, b, currentTaskCanceled, ffiCallback, updateProgress)
+                appendLog("info", "任务完成: $summary")
+                _uiState.update {
+                    it.copy(
+                        activeTask = ActiveTaskState(
+                            taskId = taskId,
+                            title = title,
+                            stage = "已完成",
+                            message = summary,
+                            progressPct = 100,
+                            running = false,
+                            canceling = false,
+                            lastError = null,
+                        ),
+                    )
+                }
+                refreshAllInternal(silent = true)
+                emitToast(summary)
+                KitchenNotifications.notifyTaskFinished(
+                    context = appContext,
+                    title = title,
+                    summary = summary,
+                    success = true,
+                )
+            } catch (t: Throwable) {
+                val isCanceled = t is FfiException.Canceled ||
+                    t is CancellationException ||
+                    currentTaskCanceled.get()
+                if (isCanceled) {
+                    appendLog("warn", "任务已取消: $title")
+                    _uiState.update {
+                        it.copy(
+                            activeTask = ActiveTaskState(
+                                taskId = taskId,
+                                title = title,
+                                stage = "已取消",
+                                message = "已按请求取消",
+                                progressPct = null,
+                                running = false,
+                                canceling = false,
+                                lastError = null,
+                            ),
+                        )
+                    }
+                    refreshAllInternal(silent = true)
+                    emitToast("已取消: $title")
+                    KitchenNotifications.notifyTaskFinished(
+                        context = appContext,
+                        title = title,
+                        summary = "已由用户取消",
+                        success = false,
+                        canceled = true,
+                    )
+                } else {
+                    val errMsg = formatError(t)
+                    appendLog("error", "任务失败 ($title): $errMsg")
+                    _uiState.update {
+                        it.copy(
+                            activeTask = ActiveTaskState(
+                                taskId = taskId,
+                                title = title,
+                                stage = "执行失败",
+                                message = errMsg,
+                                progressPct = null,
+                                running = false,
+                                canceling = false,
+                                lastError = errMsg,
+                            ),
+                        )
+                    }
+                    refreshAllInternal(silent = true)
+                    emitToast("$title 失败: $errMsg")
+                    KitchenNotifications.notifyTaskFinished(
+                        context = appContext,
+                        title = title,
+                        summary = errMsg,
+                        success = false,
+                    )
+                }
+            } finally {
+                currentTaskId = null
+                currentTaskCanceled.set(false)
+                activeTaskLock.set(false)
+            }
+        }
+    }
+
+    private fun requireActiveProjectOrToast(): String? {
+        val active = _uiState.value.activeProject
+        if (active.isNullOrBlank()) {
+            emitToast("请先创建或选择一个工作区工程")
+            return null
+        }
+        return active
+    }
+
+    private fun ensureActiveProjectForImport(
+        b: KitchenBridge,
+        displayName: String,
+    ): String {
+        _uiState.value.activeProject?.takeIf { it.isNotBlank() }?.let { return it }
+        val existing = runCatching {
+            json.decodeFromString<ProjectsListDto>(b.listProjectsJson())
+        }.getOrNull()
+        val existingActive = existing?.activeProject?.takeIf { it.isNotBlank() && it != "_tools_out" }
+            ?: existing?.projects?.firstOrNull { it.name != "_tools_out" }?.name
+        if (existingActive != null) {
+            runCatching { b.selectProject(existingActive) }
+            return existingActive
+        }
+
+        val stem = displayName
+            .substringBeforeLast('.')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('_', '.', ' ')
+            .take(40)
+        val baseName = if (stem.isNotEmpty() && !stem.startsWith('.')) {
+            stem
+        } else {
+            "rom_${SimpleDateFormat("MMdd_HHmm", Locale.US).format(Date())}"
+        }
+        b.createProjectJson(baseName)
+        b.selectProject(baseName)
+        appendLog("info", "未检测到活动工程，已自动创建工程: $baseName")
+        return baseName
+    }
+
+    private fun resolveToolOutputDir(): File {
+        val state = _uiState.value
+        val active = state.activeProject
+        val dir = when {
+            !state.projectDetail?.outputPath.isNullOrBlank() -> File(state.projectDetail!!.outputPath)
+            !active.isNullOrBlank() -> {
+                val summaryOut = state.projects.firstOrNull { it.name == active }?.outputPath
+                if (!summaryOut.isNullOrBlank()) File(summaryOut) else File(workDir, active)
+            }
+            else -> toolsOutDir
+        }
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    private fun sanitizeOutputFileName(requested: String, fallback: String): String {
+        val raw = requested.trim().ifEmpty { fallback }
+        return SafStorageBridge.sanitizeFileName(raw, fallbackPrefix = "output")
+    }
+
+    private fun appendLog(level: String, message: String) {
+        val normalized = when (level.trim().lowercase(Locale.US)) {
+            "err", "error" -> "error"
+            "warn", "warning" -> "warn"
+            "debug", "trace" -> "debug"
+            else -> "info"
+        }
+        val snapshot: List<KitchenLogEntry>
+        synchronized(logLock) {
+            val entry = KitchenLogEntry(
+                id = logIdSeq.getAndIncrement(),
+                timestamp = timeFormat.format(Date()),
+                level = normalized,
+                message = message,
+            )
+            if (logBuffer.size >= MAX_LOG_ENTRIES) {
+                logBuffer.removeFirst()
+            }
+            logBuffer.addLast(entry)
+            snapshot = logBuffer.toList()
+        }
+        _uiState.update { it.copy(logs = snapshot) }
+    }
+
+    private fun formatError(t: Throwable): String {
+        val raw = t.message?.trim()
+        return if (!raw.isNullOrEmpty()) raw else t::class.java.simpleName
+    }
+
+    companion object {
+        private const val MAX_LOG_ENTRIES = 600
+        private const val PROGRESS_THROTTLE_MS = 120L
+        private const val WIDGET_SYNC_THROTTLE_MS = 500L
+    }
+}

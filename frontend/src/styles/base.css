@@ -1,0 +1,626 @@
+/* ==========================================================================
+   Base reset, ambient backdrop, application shell and flush titlebar
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--cv-bg);
+  color: var(--cv-text);
+  font-family: var(--cv-font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  accent-color: var(--cv-accent);
+}
+
+body {
+  overflow: hidden;
+  transition: background-color var(--cv-duration-theme) var(--cv-ease-out);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--cv-focus-ring);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--cv-selection-bg);
+  color: var(--cv-text);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.cv-mono {
+  font-family: var(--cv-font-mono);
+  font-size: 0.94em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.cv-muted {
+  color: var(--cv-text-muted);
+}
+
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+.cv-icon {
+  flex: 0 0 auto;
+  display: block;
+}
+
+/* Scrollbars: standard properties first, legacy WebKit fallback only when unsupported */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cv-scrollbar-thumb) transparent;
+}
+
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--cv-scrollbar-thumb);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--cv-scrollbar-thumb-hover);
+    background-clip: content-box;
+  }
+}
+
+/* ==========================================================================
+   Ambient drift backdrop: three GPU-composited orbs (transform / opacity only)
+   ========================================================================== */
+
+.bg-drift {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  contain: strict;
+}
+
+.bg-orb {
+  position: absolute;
+  border-radius: 50%;
+  will-change: transform;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0);
+  animation-duration: 90s;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-direction: alternate;
+}
+
+.bg-orb.orb-1 {
+  width: 62vmax;
+  height: 56vmax;
+  top: -22vmax;
+  left: -16vmax;
+  background: radial-gradient(closest-side, var(--cv-orb-1), transparent);
+  animation-name: cv-drift-a;
+}
+
+.bg-orb.orb-2 {
+  width: 58vmax;
+  height: 54vmax;
+  right: -18vmax;
+  bottom: -24vmax;
+  background: radial-gradient(closest-side, var(--cv-orb-2), transparent);
+  animation-name: cv-drift-b;
+  animation-duration: 110s;
+}
+
+.bg-orb.orb-3 {
+  width: 44vmax;
+  height: 40vmax;
+  top: -12vmax;
+  right: 6vmax;
+  background: radial-gradient(closest-side, var(--cv-orb-3), transparent);
+  animation-name: cv-drift-c;
+  animation-duration: 130s;
+}
+
+@keyframes cv-drift-a {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(6vmax, 4vmax, 0) scale(1.06); }
+  100% { transform: translate3d(2vmax, 9vmax, 0) scale(0.98); }
+}
+
+@keyframes cv-drift-b {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-7vmax, -3vmax, 0) scale(1.04); }
+  100% { transform: translate3d(-3vmax, -8vmax, 0) scale(1.02); }
+}
+
+@keyframes cv-drift-c {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-5vmax, 6vmax, 0) scale(1.08); }
+  100% { transform: translate3d(4vmax, 3vmax, 0) scale(0.96); }
+}
+
+/* Auto-freeze: hidden page, static backdrop option, reduced motion */
+:root[data-page-hidden] .bg-orb {
+  animation-play-state: paused;
+}
+
+:root[data-backdrop="static"] .bg-orb {
+  animation: none;
+  will-change: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-orb {
+    animation: none;
+    will-change: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* ==========================================================================
+   Application shell: titlebar / scrollable main / docked terminal drawer
+   ========================================================================== */
+
+.ck-shell {
+  position: relative;
+  z-index: 1;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.ck-main {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px var(--cv-gutter) 32px;
+  scrollbar-gutter: stable;
+  container-type: scroll-state;
+}
+
+/* Soft bottom veil: scrolled content dissolves into the backdrop above the
+   docked log drawer instead of being sliced by a hard edge. Shown only while
+   there is more content below (scroll-state query, scroll-driven fallback). */
+.ck-main::after {
+  content: "";
+  display: block;
+  flex: none;
+  position: sticky;
+  /* Sticky insets are measured from the padding edge; cancel the bottom padding
+     so the veil hugs the visible bottom edge of the scrollport. */
+  bottom: -32px;
+  z-index: 5;
+  height: 28px;
+  margin-top: -28px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--cv-bg) 94%, transparent));
+  opacity: 0;
+  transition: opacity var(--cv-duration-fast) ease;
+}
+
+@container scroll-state(scrollable: block-end) {
+  .ck-main::after {
+    opacity: 1;
+  }
+}
+
+@supports not (container-type: scroll-state) {
+  .ck-main::after {
+    animation: ck-veil-out linear both;
+    animation-timeline: scroll();
+    animation-range: calc(100% - 2rem) 100%;
+  }
+}
+
+@keyframes ck-veil-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+.ck-container {
+  width: 100%;
+  max-width: var(--cv-container-max);
+  margin: 0 auto;
+}
+
+.ck-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ck-panel[hidden] {
+  display: none;
+}
+
+.ck-panel-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ck-panel-title {
+  font-size: 1.22rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.ck-panel-sub {
+  margin-top: 2px;
+  color: var(--cv-text-muted);
+  font-size: 0.84rem;
+}
+
+/* ==========================================================================
+   Flush frosted native titlebar
+   ========================================================================== */
+
+.ck-titlebar {
+  position: relative;
+  z-index: 20;
+  height: var(--cv-titlebar-h);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 0 0 0 14px;
+  background: var(--cv-float-surface);
+  backdrop-filter: var(--cv-float-backdrop);
+  -webkit-backdrop-filter: var(--cv-float-backdrop);
+  border-bottom: var(--cv-hairline) solid var(--cv-border-strong);
+  isolation: isolate;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ck-titlebar.is-frameless {
+  cursor: default;
+}
+
+.ck-titlebar:not(:has(.ck-win-controls:not([hidden]))) {
+  padding-right: 12px;
+}
+
+/* macOS: reserve the native traffic-light area on the left and never show
+   Windows-style caption buttons on the right. */
+:root[data-platform="macos"] .ck-titlebar {
+  padding-left: 76px;
+  padding-right: 12px;
+}
+
+:root[data-platform="macos"] .ck-win-controls {
+  display: none !important;
+}
+
+.ck-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.ck-brand .cv-brand-logo {
+  border-radius: 6px;
+  box-shadow: 0 1px 4px rgba(16, 36, 30, 0.18);
+}
+
+.ck-brand-title {
+  font-size: 0.92rem;
+  font-weight: 680;
+  letter-spacing: -0.015em;
+}
+
+.ck-brand-version {
+  font-size: 0.7rem;
+  color: var(--cv-text-muted);
+  padding: 1px 6px;
+  border-radius: var(--cv-radius-pill);
+  background: var(--cv-code-bg);
+}
+
+.ck-tabs {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.ck-tabs-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-radius: var(--cv-radius-pill);
+  background: var(--cv-surface-subtle);
+  border: var(--cv-hairline) solid var(--cv-border);
+}
+
+.ck-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--cv-radius-pill);
+  border: 1px solid transparent;
+  color: var(--cv-text-secondary);
+  font-size: 0.8rem;
+  font-weight: 560;
+  white-space: nowrap;
+  transition: background-color var(--cv-duration-fast) ease, color var(--cv-duration-fast) ease;
+}
+
+.ck-tab:hover {
+  color: var(--cv-text);
+  background: var(--cv-accent-soft);
+}
+
+.ck-tab[aria-selected="true"] {
+  background: var(--cv-surface-strong);
+  color: var(--cv-accent-text);
+  font-weight: 650;
+  border-color: var(--cv-border);
+  box-shadow: 0 1px 2px rgba(15, 23, 22, 0.08), inset 0 1px 0 var(--cv-highlight);
+}
+
+.ck-tab-badge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--cv-accent);
+  color: var(--cv-accent-fg);
+  font-size: 0.66rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 1240px) {
+  .ck-tab-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .ck-tab {
+    padding: 0 10px;
+  }
+}
+
+.ck-titlebar-right {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  gap: 6px;
+}
+
+.ck-titlebar-right .cv-btn {
+  min-height: 30px;
+  height: 30px;
+}
+
+.ck-titlebar-right .cv-btn-icon {
+  width: 30px;
+}
+
+.ck-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  max-width: 240px;
+  padding: 0 10px 0 11px;
+  border-radius: var(--cv-radius-pill);
+  border: var(--cv-hairline) solid var(--cv-border-strong);
+  background: var(--cv-surface-strong);
+  color: var(--cv-text);
+  font-size: 0.79rem;
+  font-weight: 590;
+  box-shadow: inset 0 1px 0 var(--cv-highlight);
+  transition: border-color var(--cv-duration-fast) ease, background-color var(--cv-duration-fast) ease;
+}
+
+.ck-capsule:hover {
+  border-color: var(--cv-accent);
+  background: var(--cv-accent-soft);
+}
+
+.ck-capsule-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ck-capsule .cv-icon {
+  color: var(--cv-text-muted);
+}
+
+.ck-status-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--cv-text-muted);
+  opacity: 0.6;
+}
+
+.ck-status-dot[data-tone="success"] {
+  opacity: 1;
+  background: var(--cv-success);
+  box-shadow: 0 0 0 3px var(--cv-success-soft);
+}
+
+.ck-status-dot[data-tone="warning"] {
+  opacity: 1;
+  background: var(--cv-warning);
+  box-shadow: 0 0 0 3px var(--cv-warning-soft);
+}
+
+.ck-status-dot[data-tone="danger"] {
+  opacity: 1;
+  background: var(--cv-danger);
+  box-shadow: 0 0 0 3px var(--cv-danger-soft);
+}
+
+.ck-status-dot[data-tone="info"] {
+  opacity: 1;
+  background: var(--cv-info);
+  box-shadow: 0 0 0 3px var(--cv-info-soft);
+}
+
+.ck-job-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--cv-radius-pill);
+  background: var(--cv-accent-soft);
+  color: var(--cv-accent-text);
+  font-size: 0.78rem;
+  font-weight: 640;
+  white-space: nowrap;
+}
+
+.ck-job-indicator:hover {
+  background: color-mix(in srgb, var(--cv-accent) 22%, transparent);
+}
+
+.ck-win-controls {
+  display: inline-flex;
+  align-items: stretch;
+  height: 100%;
+  margin-left: 4px;
+}
+
+.ck-win-sep {
+  width: 1px;
+  height: 18px;
+  align-self: center;
+  background: var(--cv-border-strong);
+  margin-right: 4px;
+}
+
+.ck-win-btn {
+  width: 46px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cv-text-secondary);
+  transition: background-color var(--cv-duration-fast) ease, color var(--cv-duration-fast) ease;
+}
+
+.ck-win-btn:hover {
+  background: var(--cv-accent-soft);
+  color: var(--cv-text);
+}
+
+.ck-win-btn.is-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
+/* Offline banner */
+.ck-offline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: var(--cv-radius-md);
+  background: var(--cv-warning-soft);
+  border: var(--cv-hairline) solid var(--cv-warning-border);
+  color: var(--cv-warning-text);
+  font-size: 0.84rem;
+}
+
+.ck-offline-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ck-offline-text strong {
+  display: block;
+  font-weight: 650;
+}

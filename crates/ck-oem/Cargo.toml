@@ -1,0 +1,25 @@
+[package]
+name = "ck-oem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ck-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+byteorder.workspace = true
+flate2.workspace = true
+bzip2.workspace = true
+lzma-rust2.workspace = true
+zstd.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+regex.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+tar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

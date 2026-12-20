@@ -1,0 +1,1396 @@
+use ck_common::{
+    detect_file_format, CancelToken, CkError, CkResult, ImageFormat, NoopSink, ProgressSink,
+};
+use ck_engine::{
+    handle_mcp_request, parse_device_build_info, validate_project_name, ConvertRequest,
+    ImportRequest, JobStatus, KitchenEngine, KitchenEvent, KitchenSettings, PackRequest,
+    PackSuperRequest, PackZipRequest, PatchMetadataRequest, ProjectStructure, UnpackRequest,
+};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::tempdir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+#[test]
+fn project_crud_and_build_prop_summary() {
+    let tmp = tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut settings = KitchenSettings::with_work_root(tmp.path().join("work"));
+    settings.project_structure = ProjectStructure::Split;
+    let engine = KitchenEngine::new(settings, Some(cfg_path.clone()));
+
+    // Validate path traversal & Windows reserved names rejected
+    assert!(validate_project_name("../escape").is_err());
+    assert!(validate_project_name("a/b").is_err());
+    assert!(validate_project_name("a\\b").is_err());
+    assert!(validate_project_name("CON").is_err());
+    assert!(validate_project_name("nul.txt").is_err());
+    assert!(validate_project_name("COM1").is_err());
+    assert!(validate_project_name(".").is_err());
+    assert!(validate_project_name("..").is_err());
+    assert!(validate_project_name(".hidden").is_err());
+    assert!(validate_project_name("my_rom_v1").is_ok());
+
+    // Create project
+    let created = engine.create_project("songyuan_os4").unwrap();
+    assert_eq!(created.name, "songyuan_os4");
+    assert_eq!(
+        engine.settings().active_project.as_deref(),
+        Some("songyuan_os4")
+    );
+    assert!(cfg_path.is_file());
+
+    // List projects
+    let projects = engine.list_projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "songyuan_os4");
+
+    // Populate synthetic build.prop files across priority hierarchy
+    let work_dir = tmp.path().join("work").join("songyuan_os4");
+    fs::create_dir_all(work_dir.join("system/system")).unwrap();
+    fs::create_dir_all(work_dir.join("product/etc")).unwrap();
+    fs::create_dir_all(work_dir.join("vendor")).unwrap();
+
+    fs::write(
+        work_dir.join("system/system/build.prop"),
+        "\
+# System build.prop
+ro.build.version.release=16
+ro.build.version.sdk=36
+ro.build.version.security_patch=2026-12-01
+ro.system.build.fingerprint=Xiaomi/songyuan/songyuan:16/BP2A/OS4.0.1:user/release-keys
+ro.product.system.brand=Xiaomi
+ro.product.system.manufacturer=Xiaomi
+ro.system.build.date=Sat Dec 19 10:00:00 CST 2026
+ro.product.cpu.abi=arm64-v8a
+",
+    )
+    .unwrap();
+
+    fs::write(
+        work_dir.join("product/etc/build.prop"),
+        "\
+ro.product.product.brand=ProductBrand
+ro.product.model=25108PN68C
+ro.product.marketname=Xiaomi 17 Pro
+ro.product.device=songyuan
+ro.mi.os.version.name=OS4.0.1.0.WOBCNXM
+ro.build.version.incremental=OS4.0.1.0.WOBCNXM
+",
+    )
+    .unwrap();
+
+    fs::write(
+        work_dir.join("vendor/build.prop"),
+        "\
+ro.product.vendor.brand=Xiaomi
+ro.build.version.release=15
+",
+    )
+    .unwrap();
+
+    // Summary parses device build info with priority merge
+    let summary = engine.project_summary("songyuan_os4").unwrap();
+    assert_eq!(summary.project, "songyuan_os4");
+    assert!(summary.total_bytes > 0);
+    assert!(summary.file_count >= 3);
+    assert_eq!(summary.device.brand.as_deref(), Some("Xiaomi"));
+    assert_eq!(summary.device.manufacturer.as_deref(), Some("Xiaomi"));
+    assert_eq!(summary.device.model.as_deref(), Some("25108PN68C"));
+    assert_eq!(summary.device.market_name.as_deref(), Some("Xiaomi 17 Pro"));
+    assert_eq!(summary.device.device.as_deref(), Some("songyuan"));
+    // system/system/build.prop (16) beats vendor/build.prop (15)
+    assert_eq!(summary.device.android_version.as_deref(), Some("16"));
+    assert_eq!(summary.device.sdk_version.as_deref(), Some("36"));
+    assert_eq!(
+        summary.device.os_version.as_deref(),
+        Some("OS4.0.1.0.WOBCNXM")
+    );
+    assert_eq!(
+        summary.device.incremental.as_deref(),
+        Some("OS4.0.1.0.WOBCNXM")
+    );
+    assert_eq!(summary.device.security_patch.as_deref(), Some("2026-12-01"));
+    assert_eq!(summary.device.abi.as_deref(), Some("arm64-v8a"));
+    assert!(summary.device.fingerprint.is_some());
+
+    // Rename project (active project updates too)
+    let renamed = engine
+        .rename_project("songyuan_os4", "songyuan_v2")
+        .unwrap();
+    assert_eq!(renamed.name, "songyuan_v2");
+    assert_eq!(
+        engine.settings().active_project.as_deref(),
+        Some("songyuan_v2")
+    );
+    assert_eq!(engine.list_projects().unwrap().len(), 1);
+
+    // Delete project (clears active project)
+    engine.delete_project("songyuan_v2").unwrap();
+    assert!(engine.list_projects().unwrap().is_empty());
+    assert_eq!(engine.settings().active_project, None);
+}
+
+#[test]
+fn pure_rust_erofs_pack_inspect_unpack_and_format_conversions() {
+    let tmp = tempdir().unwrap();
+    // Point external tools dir to an empty dir so built-in pure-Rust EROFS is exercised cleanly
+    let mut settings = KitchenSettings::with_work_root(tmp.path().join("work"));
+    settings.project_structure = ProjectStructure::Single;
+    settings.external_tools_dir = tmp.path().join("no_ext_tools").display().to_string();
+    let engine = KitchenEngine::new(settings, None);
+    let sink = NoopSink::new();
+
+    engine.create_project("erofs_lab").unwrap();
+    let work_dir = tmp.path().join("work").join("erofs_lab");
+    let part_dir = work_dir.join("product");
+    fs::create_dir_all(part_dir.join("etc")).unwrap();
+    fs::create_dir_all(part_dir.join("bin")).unwrap();
+
+    let prop_text = "ro.product.model=CervineTest\nro.build.version.release=16\n";
+    let bin_payload = b"#!/system/bin/sh\necho hello cervine\n".repeat(256);
+    fs::write(part_dir.join("etc/build.prop"), prop_text).unwrap();
+    fs::write(part_dir.join("bin/cervine_tool"), &bin_payload).unwrap();
+
+    // 1. Patch metadata explicitly
+    let patch_reports = engine
+        .patch_metadata_sync(
+            "erofs_lab",
+            &PatchMetadataRequest {
+                partitions: vec!["product".into()],
+                patch_fs_config: true,
+                patch_file_contexts: true,
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(patch_reports.len(), 1);
+    assert!(work_dir.join("config/product_fs_config").is_file());
+    assert!(work_dir.join("config/product_file_contexts").is_file());
+
+    // 2. Pack EROFS (pure-Rust built-in with lz4)
+    let packed = engine
+        .pack_partitions_sync(
+            "erofs_lab",
+            &PackRequest {
+                partitions: vec!["product".into()],
+                output_format: "raw".into(),
+                target_fs: Some("erofs".into()),
+                erofs_compression: "lz4".into(),
+                utc_timestamp: Some(1_700_000_000),
+                patch_fs_config: true,
+                patch_file_contexts: true,
+                remove_source_dir: true,
+                ..PackRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(packed.len(), 1);
+    let erofs_img = packed[0].clone();
+    assert!(erofs_img.is_file());
+    assert!(!part_dir.exists());
+    assert_eq!(detect_file_format(&erofs_img).unwrap(), ImageFormat::Erofs);
+    let original_raw_bytes = fs::read(&erofs_img).unwrap();
+
+    // 3. Inspect file full (with SHA-256) & partition details
+    let inspected = engine.inspect_file(&erofs_img, true).unwrap();
+    assert_eq!(inspected.format, "erofs");
+    assert_eq!(inspected.sha256.as_ref().map(String::len), Some(64));
+    assert!(inspected
+        .details
+        .iter()
+        .any(|r| r.key.contains("Volume Name") && r.value == "product"));
+
+    let part_details = engine
+        .inspect_partition_details("erofs_lab", "product.img")
+        .unwrap();
+    assert_eq!(part_details.format, "erofs");
+    assert!(part_details.sections.len() >= 2);
+
+    // 4. Unpack EROFS back into directory and verify file contents
+    let unpacked = engine
+        .unpack_partitions_sync(
+            "erofs_lab",
+            &UnpackRequest {
+                partitions: vec!["product.img".into()],
+                source_kind: Some("auto".into()),
+                delete_source: false,
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(unpacked.len(), 1);
+    assert_eq!(
+        fs::read_to_string(part_dir.join("etc/build.prop")).unwrap(),
+        prop_text
+    );
+    assert_eq!(
+        fs::read(part_dir.join("bin/cervine_tool")).unwrap(),
+        bin_payload
+    );
+    assert!(work_dir.join("config/parts_info.json").is_file());
+
+    // 5. Convert raw -> sparse -> new.dat.br -> raw!
+    let sparse_outs = engine
+        .convert_images_sync(
+            "erofs_lab",
+            &ConvertRequest {
+                files: vec!["product.img".into()],
+                src_format: "auto".into(),
+                dst_format: "sparse".into(),
+                ..ConvertRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(
+        detect_file_format(&sparse_outs[0]).unwrap(),
+        ImageFormat::Sparse
+    );
+
+    let br_outs = engine
+        .convert_images_sync(
+            "erofs_lab",
+            &ConvertRequest {
+                files: vec!["product.img".into()],
+                src_format: "auto".into(),
+                dst_format: "br".into(),
+                brotli_quality: 2,
+                dat_version: 4,
+                delete_source: true,
+                ..ConvertRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert!(br_outs[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with(".new.dat.br"));
+    assert!(work_dir.join("product.transfer.list").is_file());
+    assert!(!work_dir.join("product.img").exists());
+
+    let restored_raw = engine
+        .convert_images_sync(
+            "erofs_lab",
+            &ConvertRequest {
+                files: vec!["product.new.dat.br".into()],
+                src_format: "auto".into(),
+                dst_format: "raw".into(),
+                delete_source: true,
+                ..ConvertRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(
+        detect_file_format(&restored_raw[0]).unwrap(),
+        ImageFormat::Erofs
+    );
+    assert_eq!(fs::read(&restored_raw[0]).unwrap(), original_raw_bytes);
+}
+
+#[test]
+fn pure_rust_super_pack_and_unpack_roundtrip() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    let sink = NoopSink::new();
+
+    engine.create_project("super_lab").unwrap();
+    let work_dir = tmp.path().join("work").join("super_lab");
+
+    // Create two synthetic 4KiB-aligned partition images
+    let sys_data: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+    let ven_data: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    fs::write(work_dir.join("system.img"), &sys_data).unwrap();
+    fs::write(work_dir.join("vendor.img"), &ven_data).unwrap();
+
+    // Pack sparse Virtual-A/B super.img with intentionally small requested size (tests auto-bump!)
+    let info = engine
+        .pack_super_sync(
+            "super_lab",
+            &PackSuperRequest {
+                partitions: vec!["system".into(), "vendor".into()],
+                group_name: "qti_dynamic_partitions".into(),
+                block_device_name: "super".into(),
+                super_size_bytes: 4096, // too small -> auto-adjusted to safe aligned minimum
+                slot_mode: "virtual_ab".into(),
+                sparse: true,
+                readonly: true,
+                delete_source: true,
+            },
+            &sink,
+        )
+        .unwrap();
+
+    assert!(info.sparse);
+    assert!(work_dir.join("super.img").is_file());
+    assert!(!work_dir.join("system.img").exists());
+    assert!(!work_dir.join("vendor.img").exists());
+
+    // Inspect sparse super.img detects super sections
+    let details = engine
+        .inspect_partition_details("super_lab", "super.img")
+        .unwrap();
+    assert_eq!(details.format, "super");
+    assert!(details
+        .sections
+        .iter()
+        .any(|s| s.title.contains("Super (liblp)")));
+
+    // Unpack super.img back into work dir (directly from sparse!)
+    let unpacked = engine
+        .unpack_partitions_sync(
+            "super_lab",
+            &UnpackRequest {
+                partitions: vec!["system_a".into(), "vendor_a".into()],
+                source_kind: Some("super".into()),
+                delete_source: false,
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(unpacked.len(), 2);
+    assert_eq!(fs::read(work_dir.join("system_a.img")).unwrap(), sys_data);
+    assert_eq!(fs::read(work_dir.join("vendor_a.img")).unwrap(), ven_data);
+}
+
+#[test]
+fn hybrid_rom_zip_import_and_apk_backup_restore() {
+    let tmp = tempdir().unwrap();
+    let mut settings = KitchenSettings::with_work_root(tmp.path().join("work"));
+    settings.project_structure = ProjectStructure::Split;
+    let engine = KitchenEngine::new(settings, None);
+    let sink = NoopSink::new();
+
+    engine.create_project("zip_lab").unwrap();
+    let work_dir = tmp.path().join("work").join("zip_lab");
+    let out_dir = work_dir.join("output");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Write a 2 MiB image + a small image into output_dir, threshold 1 MiB
+    fs::write(out_dir.join("boot.img"), vec![0xAA; 16 * 1024]).unwrap();
+    fs::write(out_dir.join("system.img"), vec![0x55; 2 * 1024 * 1024]).unwrap();
+
+    let zip_path = engine
+        .pack_rom_zip_sync(
+            "zip_lab",
+            &PackZipRequest {
+                output_path: None,
+                hybrid_mode: true,
+                device_code: Some("songyuan".into()),
+                zstd_threshold_mb: Some(1),
+            },
+            &sink,
+        )
+        .unwrap();
+    assert!(zip_path.is_file());
+
+    // Inspect generated hybrid ZIP contents
+    {
+        let mut archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert!(archive.by_name("images/boot.img").is_ok());
+        assert!(archive.by_name("images/system.img.zst").is_ok());
+        let mut script = String::new();
+        archive
+            .by_name("META-INF/com/google/android/update-binary")
+            .unwrap()
+            .read_to_string(&mut script)
+            .unwrap();
+        assert!(script.contains("songyuan"));
+        assert!(script.contains("zstd -dc"));
+    }
+
+    // Test nested ZIP import
+    let inner_zip = tmp.path().join("inner.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&inner_zip).unwrap());
+        zw.start_file(
+            "boot.img",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(b"ANDROID!dummy_boot").unwrap();
+        zw.finish().unwrap();
+    }
+    let outer_zip = tmp.path().join("outer.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&outer_zip).unwrap());
+        zw.start_file(
+            "inner.zip",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(&fs::read(&inner_zip).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    engine.create_project("import_lab").unwrap();
+    let imported = engine
+        .import_source_sync(
+            "import_lab",
+            &ImportRequest {
+                source_path: outer_zip.display().to_string(),
+                source_name: None,
+                auto_unpack: Some(false),
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(imported.len(), 1);
+    assert!(tmp.path().join("work/import_lab/boot.img").is_file());
+
+    // Test APK backup / remove / restore preserving relative path
+    let apk_rel = "product/priv-app/DemoApp/DemoApp.apk";
+    let apk_abs = work_dir.join(apk_rel);
+    fs::create_dir_all(apk_abs.parent().unwrap()).unwrap();
+    fs::write(&apk_abs, b"PK\x03\x04fakeapk").unwrap();
+
+    let (removed, bcnt) = engine
+        .remove_apks("zip_lab", &[apk_rel.to_string()], true)
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(bcnt, 1);
+    assert!(!apk_abs.exists());
+    assert!(work_dir.join(".apk-backup").join(apk_rel).is_file());
+
+    let (restored, bcnt_after) = engine.restore_apks("zip_lab", None).unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(bcnt_after, 0);
+    assert!(apk_abs.is_file());
+}
+
+#[tokio::test]
+async fn async_job_manager_broadcast_and_mcp_jsonrpc() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    engine.create_project("mcp_proj").unwrap();
+
+    // Subscribe before spawning job
+    let mut rx = engine.jobs().subscribe();
+    let job_id = engine
+        .jobs()
+        .spawn_blocking_job("Test Job", Some("mcp_proj".into()), |sink| {
+            sink.info("Step 1 running");
+            sink.step_progress(Some(50.0), "Halfway", 1, 2);
+            sink.check_canceled()?;
+            Ok(())
+        });
+
+    let mut saw_started = false;
+    let mut saw_progress = false;
+    let mut saw_log = false;
+    let mut saw_finished = false;
+    let mut saw_ws = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_started && saw_progress && saw_log && saw_finished && saw_ws) {
+        let ev = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for job events")
+            .expect("broadcast receive error");
+        match ev {
+            KitchenEvent::JobStarted { job_id: jid, .. } if jid == job_id => saw_started = true,
+            KitchenEvent::JobProgress {
+                job_id: jid,
+                step,
+                total_steps,
+                ..
+            } if jid == job_id => {
+                if step == Some(1) && total_steps == Some(2) {
+                    saw_progress = true;
+                }
+            }
+            KitchenEvent::JobLog {
+                job_id: Some(jid),
+                message,
+                ..
+            } if jid == job_id && message.contains("Step 1") => saw_log = true,
+            KitchenEvent::JobFinished {
+                job_id: jid,
+                status,
+                ..
+            } if jid == job_id => {
+                assert_eq!(status, JobStatus::Completed);
+                saw_finished = true;
+            }
+            KitchenEvent::WorkspaceChanged {
+                project: Some(ref p),
+            } if p == "mcp_proj" => saw_ws = true,
+            _ => {}
+        }
+    }
+
+    let job_info = engine.jobs().get_job(&job_id).unwrap();
+    assert_eq!(job_info.status, JobStatus::Completed);
+    assert_eq!(job_info.percent, Some(100.0));
+
+    // Test MCP JSON-RPC: initialize, tools/list, tools/call (list_projects & list_toolchains)
+    let init_resp = handle_mcp_request(
+        &engine,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+    );
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "cervine-kitchen");
+
+    let list_tools_resp = handle_mcp_request(
+        &engine,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    let tools = list_tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    assert!(tools.iter().any(|t| t["name"] == "list_projects"));
+    assert!(tools.iter().any(|t| t["name"] == "inspect_file"));
+
+    let call_projects = handle_mcp_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "list_projects", "arguments": {} }
+        }),
+    );
+    assert_eq!(call_projects["result"]["isError"], false);
+    let text = call_projects["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["projects"][0]["name"], "mcp_proj");
+
+    let call_tools = handle_mcp_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_toolchains", "arguments": {} }
+        }),
+    );
+    assert_eq!(call_tools["result"]["isError"], false);
+
+    let call_summary = handle_mcp_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "get_project_summary", "arguments": { "project": "mcp_proj" } }
+        }),
+    );
+    assert_eq!(call_summary["result"]["isError"], false);
+
+    let call_parts = handle_mcp_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "list_partitions", "arguments": { "project": "mcp_proj" } }
+        }),
+    );
+    assert_eq!(call_parts["result"]["isError"], false);
+
+    let bad_method = handle_mcp_request(
+        &engine,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "no/such_method" }),
+    );
+    assert_eq!(bad_method["error"]["code"], -32601);
+
+    // Test job cancellation lifecycle
+    let mut rx2 = engine.jobs().subscribe();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let cancel_id = engine
+        .jobs()
+        .spawn_blocking_job("Cancellable Job", None, move |sink| {
+            let _ = started_tx.send(());
+            loop {
+                sink.check_canceled()?;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(engine.jobs().cancel_job(&cancel_id));
+
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(cancel_deadline, rx2.recv())
+            .await
+            .expect("timed out waiting for cancel finish")
+            .expect("broadcast error");
+        if let KitchenEvent::JobFinished { job_id, status, .. } = ev {
+            if job_id == cancel_id {
+                assert_eq!(status, JobStatus::Canceled);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        engine.jobs().get_job(&cancel_id).unwrap().status,
+        JobStatus::Canceled
+    );
+}
+
+#[test]
+fn zip_slip_rejected_and_delete_partition_cleans_sidecars() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    let sink = NoopSink::new();
+    engine.create_project("sec_lab").unwrap();
+
+    // Craft a ZIP containing a path traversal entry
+    let evil_zip = tmp.path().join("evil.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&evil_zip).unwrap());
+        zw.start_file(
+            "../escaped.txt",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(b"evil").unwrap();
+        zw.finish().unwrap();
+    }
+    let res = engine.import_source_sync(
+        "sec_lab",
+        &ImportRequest {
+            source_path: evil_zip.display().to_string(),
+            source_name: None,
+            auto_unpack: Some(false),
+        },
+        &sink,
+    );
+    assert!(res.is_err());
+    assert!(!tmp.path().join("work/escaped.txt").exists());
+
+    // Test delete_partition removes image + sidecar files + zstd convert
+    let work_dir = tmp.path().join("work/sec_lab");
+    let raw_bytes = vec![0x42u8; 8192];
+    fs::write(work_dir.join("odm.img"), &raw_bytes).unwrap();
+    fs::write(work_dir.join("config/odm_fs_config"), "odm 0 0 0755\n").unwrap();
+    fs::write(
+        work_dir.join("config/odm_file_contexts"),
+        "/odm u:object_r:vendor_file:s0\n",
+    )
+    .unwrap();
+
+    let zst_outs = engine
+        .convert_images_sync(
+            "sec_lab",
+            &ConvertRequest {
+                files: vec!["odm.img".into()],
+                src_format: "raw".into(),
+                dst_format: "zstd".into(),
+                zstd_level: 3,
+                delete_source: true,
+                ..ConvertRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(detect_file_format(&zst_outs[0]).unwrap(), ImageFormat::Zstd);
+
+    let back_raw = engine
+        .convert_images_sync(
+            "sec_lab",
+            &ConvertRequest {
+                files: vec!["odm.img.zst".into()],
+                src_format: "auto".into(),
+                dst_format: "raw".into(),
+                delete_source: true,
+                ..ConvertRequest::default()
+            },
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(fs::read(&back_raw[0]).unwrap(), raw_bytes);
+
+    engine.delete_partition("sec_lab", "odm").unwrap();
+    assert!(!work_dir.join("odm.img").exists());
+    assert!(!work_dir.join("config/odm_fs_config").exists());
+    assert!(!work_dir.join("config/odm_file_contexts").exists());
+}
+
+#[test]
+fn scan_partitions_filters_ota_metadata_and_keeps_real_partitions() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    engine.create_project("ota_scan_lab").unwrap();
+    let work_dir = tmp.path().join("work/ota_scan_lab");
+
+    // Non-partition OTA metadata & script/config files that must be ignored
+    for ignored in [
+        "apex_info.pb",
+        "care_map.pb",
+        "care_map",
+        "apex_info",
+        "otacert",
+        "compatibility.zip",
+        "payload_properties.txt",
+        "build.prop",
+        "manifest.json",
+        "metadata.xml",
+        "cert.pem",
+        "key.x509",
+        "rom.sig",
+        "checksum.sha256",
+        "checksum.md5",
+        "unpack.log",
+        "flash.cfg",
+        "device.ini",
+        "flash_all.sh",
+        "flash_all.bat",
+        "helper.py",
+        "README.md",
+        "system.transfer.list",
+        "system.patch.dat",
+    ] {
+        fs::write(work_dir.join(ignored), b"metadata").unwrap();
+    }
+    fs::create_dir_all(work_dir.join("META-INF/com/android")).unwrap();
+    fs::write(work_dir.join("META-INF/com/android/metadata"), b"ota").unwrap();
+
+    // Real firmware/partition files & unpacked directory that must be kept
+    fs::write(work_dir.join("payload.bin"), b"CrAU\x00\x00\x00\x00").unwrap();
+    fs::write(work_dir.join("boot.img"), b"ANDROID!dummy").unwrap();
+    fs::write(work_dir.join("system.new.dat.br"), b"brotli").unwrap();
+    fs::write(work_dir.join("super.img"), b"superdata").unwrap();
+    fs::write(work_dir.join("modem.bin"), b"modem").unwrap();
+    fs::create_dir_all(work_dir.join("product")).unwrap();
+    fs::write(work_dir.join("product/marker"), b"ok").unwrap();
+
+    let parts = engine.scan_partitions("ota_scan_lab").unwrap();
+    let file_names: Vec<&str> = parts.iter().map(|p| p.file_name.as_str()).collect();
+
+    assert!(file_names.contains(&"payload.bin"));
+    assert!(file_names.contains(&"boot.img"));
+    assert!(file_names.contains(&"system.new.dat.br"));
+    assert!(file_names.contains(&"super.img"));
+    assert!(file_names.contains(&"modem.bin"));
+    assert!(file_names.contains(&"product"));
+
+    assert!(!file_names.contains(&"apex_info.pb"));
+    assert!(!file_names.contains(&"care_map.pb"));
+    assert!(!file_names.contains(&"payload_properties.txt"));
+    assert!(!file_names.contains(&"otacert"));
+    assert!(!file_names.contains(&"compatibility.zip"));
+    assert!(!file_names.contains(&"META-INF"));
+    assert_eq!(parts.len(), 6);
+}
+
+#[test]
+fn parse_device_build_info_hyperos4_mtk_dash_real_world() {
+    let tmp = tempdir().unwrap();
+    let work_dir = tmp.path();
+
+    fs::create_dir_all(work_dir.join("system/system")).unwrap();
+    fs::create_dir_all(work_dir.join("vendor")).unwrap();
+    fs::create_dir_all(work_dir.join("mi_ext/etc")).unwrap();
+    fs::create_dir_all(work_dir.join("odm_dlkm/etc")).unwrap();
+    fs::create_dir_all(work_dir.join("vendor_dlkm/etc")).unwrap();
+    fs::create_dir_all(work_dir.join("system_dlkm/etc")).unwrap();
+
+    // GSI system build.prop with missi placeholders
+    fs::write(
+        work_dir.join("system/system/build.prop"),
+        "\
+ro.product.system.brand=Xiaomi
+ro.product.system.device=missi
+ro.product.system.model=missi
+ro.system.build.id=CP2A.260605.016
+ro.system.build.version.release=17
+ro.system.build.version.sdk=37
+",
+    )
+    .unwrap();
+
+    // MTK vendor build.prop: earlier generic alps/mgvi lines overridden by later real lines!
+    fs::write(
+        work_dir.join("vendor/build.prop"),
+        "\
+ro.product.vendor.brand=alps
+ro.product.vendor.device=mgvi_64_64only_armv82
+ro.product.vendor.model=hal_mgvi_model
+ro.product.vendor.manufacturer=alps
+# Device-specific overrides later in the same file
+ro.product.vendor.brand=Redmi
+ro.product.vendor.manufacturer=Xiaomi
+ro.product.vendor.device=dash
+ro.product.vendor.model=2602BRT18C
+",
+    )
+    .unwrap();
+
+    // HyperOS 4 mi_ext build.prop
+    fs::write(
+        work_dir.join("mi_ext/etc/build.prop"),
+        "\
+ro.mi.os.version.incremental=OS4.0.5.0.XPLCNXM
+ro.mi.os.version.name=OS4.0
+ro.product.mod_device=dash
+",
+    )
+    .unwrap();
+
+    // DLKM partitions with marketname
+    fs::write(
+        work_dir.join("odm_dlkm/etc/build.prop"),
+        "\
+ro.product.odm_dlkm.brand=Redmi
+ro.product.odm_dlkm.device=dash
+ro.product.odm_dlkm.model=2602BRT18C
+ro.product.odm_dlkm.marketname=REDMI Turbo 5 Max
+",
+    )
+    .unwrap();
+
+    let info = parse_device_build_info(work_dir);
+    assert_eq!(info.brand.as_deref(), Some("Redmi"));
+    assert_eq!(info.manufacturer.as_deref(), Some("Xiaomi"));
+    assert_eq!(info.device.as_deref(), Some("dash"));
+    assert_eq!(info.model.as_deref(), Some("2602BRT18C"));
+    assert_eq!(info.market_name.as_deref(), Some("REDMI Turbo 5 Max"));
+    assert_eq!(info.os_version.as_deref(), Some("OS4.0.5.0.XPLCNXM"));
+    assert_eq!(info.android_version.as_deref(), Some("17"));
+    assert_eq!(info.sdk_version.as_deref(), Some("37"));
+}
+
+#[test]
+fn pack_rom_zip_excludes_payload_metadata_and_deduplicates_sdat_in_hybrid_mode() {
+    let tmp = tempdir().unwrap();
+    let mut settings = KitchenSettings::with_work_root(tmp.path().join("work"));
+    settings.project_structure = ProjectStructure::Single;
+    let engine = KitchenEngine::new(settings, None);
+    let sink = NoopSink::new();
+
+    engine.create_project("clean_zip_lab").unwrap();
+    let work_dir = tmp.path().join("work/clean_zip_lab");
+
+    // Source OTA leftovers that must NEVER enter the packed ROM ZIP
+    fs::write(work_dir.join("payload.bin"), b"CrAUsource_payload").unwrap();
+    fs::write(work_dir.join("apex_info.pb"), b"pb").unwrap();
+    fs::write(work_dir.join("care_map.pb"), b"pb").unwrap();
+    fs::write(work_dir.join("build.prop"), b"ro.test=1\n").unwrap();
+    fs::write(work_dir.join("summary.json"), b"{}").unwrap();
+    fs::write(work_dir.join("unpack.log"), b"log").unwrap();
+    fs::create_dir_all(work_dir.join("META-INF/com/android")).unwrap();
+    fs::write(work_dir.join("META-INF/com/android/metadata"), b"old-meta").unwrap();
+    fs::write(work_dir.join("META-INF/com/android/otacert"), b"old-cert").unwrap();
+
+    // Partition `system` has BOTH system.img AND orphan sdat artifacts -> only system.img should be packed
+    fs::write(work_dir.join("system.img"), vec![0x42u8; 2 * 1024 * 1024]).unwrap();
+    fs::write(work_dir.join("system.new.dat.br"), b"dup_br").unwrap();
+    fs::write(work_dir.join("system.new.dat"), b"dup_dat").unwrap();
+    fs::write(work_dir.join("system.transfer.list"), b"dup_tl").unwrap();
+    fs::write(work_dir.join("system.patch.dat"), b"dup_patch").unwrap();
+
+    // Partition `vendor` ONLY has sdat artifacts (no vendor.img) -> must be included normally
+    fs::write(work_dir.join("vendor.new.dat.br"), b"vendor_br").unwrap();
+    fs::write(work_dir.join("vendor.transfer.list"), b"vendor_tl").unwrap();
+    fs::write(work_dir.join("vendor.patch.dat"), b"vendor_patch").unwrap();
+
+    let zip_path = engine
+        .pack_rom_zip_sync(
+            "clean_zip_lab",
+            &PackZipRequest {
+                output_path: None,
+                hybrid_mode: true,
+                device_code: Some("dash".into()),
+                zstd_threshold_mb: Some(1),
+            },
+            &sink,
+        )
+        .unwrap();
+
+    let mut archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index_raw(i).unwrap().name().to_string())
+        .collect();
+
+    // Hybrid-staged system.img.zst + generated update-binary/updater-script
+    assert!(names.iter().any(|n| n == "images/system.img.zst"));
+    assert!(names
+        .iter()
+        .any(|n| n == "META-INF/com/google/android/update-binary"));
+    assert!(names
+        .iter()
+        .any(|n| n == "META-INF/com/google/android/updater-script"));
+
+    // Orphan system sdat companions deduplicated
+    assert!(!names.iter().any(|n| n.contains("system.new.dat")));
+    assert!(!names.iter().any(|n| n.contains("system.transfer.list")));
+    assert!(!names.iter().any(|n| n.contains("system.patch.dat")));
+
+    // Standalone vendor sdat artifacts preserved
+    assert!(names.iter().any(|n| n == "vendor.new.dat.br"));
+    assert!(names.iter().any(|n| n == "vendor.transfer.list"));
+    assert!(names.iter().any(|n| n == "vendor.patch.dat"));
+
+    // Excluded leftovers absent
+    assert!(!names.iter().any(|n| n.contains("payload.bin")));
+    assert!(!names.iter().any(|n| n.ends_with(".pb")));
+    assert!(!names.iter().any(|n| n.ends_with(".prop")));
+    assert!(!names.iter().any(|n| n.ends_with(".json")));
+    assert!(!names.iter().any(|n| n.ends_with(".log")));
+    assert!(!names.iter().any(|n| n.contains("META-INF/com/android/")));
+}
+
+struct RecordingCancelSink {
+    percents: Mutex<Vec<f32>>,
+    cancel_after_checks: Option<usize>,
+    checks: AtomicUsize,
+    cancel: CancelToken,
+}
+
+impl RecordingCancelSink {
+    fn new(cancel_after_checks: Option<usize>) -> Self {
+        Self {
+            percents: Mutex::new(Vec::new()),
+            cancel_after_checks,
+            checks: AtomicUsize::new(0),
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
+impl ProgressSink for RecordingCancelSink {
+    fn progress(&self, percent: Option<f32>, _message: &str) {
+        if let Some(p) = percent {
+            self.percents.lock().unwrap().push(p);
+        }
+    }
+
+    fn log(&self, _level: ck_common::LogLevel, _message: &str) {}
+
+    fn cancel_token(&self) -> &CancelToken {
+        &self.cancel
+    }
+
+    fn check_canceled(&self) -> CkResult<()> {
+        let count = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(limit) = self.cancel_after_checks {
+            if count >= limit {
+                self.cancel.cancel();
+            }
+        }
+        if self.cancel.is_canceled() {
+            Err(CkError::Canceled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn extract_zip_safe_byte_weighted_progress_and_mid_copy_cancellation() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    engine.create_project("stream_lab").unwrap();
+
+    // Build a ZIP with a tiny entry + a 1.5 MiB entry (6 chunks of 256 KiB)
+    let zip_src = tmp.path().join("big.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&zip_src).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zw.start_file("tiny.bin", opts).unwrap();
+        zw.write_all(b"abcd").unwrap();
+        zw.start_file("big.img", opts).unwrap();
+        zw.write_all(&vec![0xABu8; 1536 * 1024]).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // 1. Full extraction emits multiple smooth byte-weighted progress updates (not stuck on entry count!)
+    let rec_sink = RecordingCancelSink::new(None);
+    let imported = engine
+        .import_source_sync(
+            "stream_lab",
+            &ImportRequest {
+                source_path: zip_src.display().to_string(),
+                source_name: None,
+                auto_unpack: Some(false),
+            },
+            &rec_sink,
+        )
+        .unwrap();
+    assert_eq!(imported.len(), 2);
+    let pcts = rec_sink.percents.lock().unwrap().clone();
+    // Must have intermediate byte-weighted updates between 5% and 95% during big.img extraction
+    let intermediate_count = pcts.iter().filter(|&&p| p > 5.0 && p < 95.0).count();
+    assert!(
+        intermediate_count >= 3,
+        "expected smooth mid-file progress updates, got {pcts:?}"
+    );
+    assert!((pcts.last().copied().unwrap_or_default() - 100.0).abs() < 0.01);
+
+    // 2. Mid-copy cancellation aborts and cleans up the partial file
+    engine.create_project("cancel_lab").unwrap();
+    let cancel_work = tmp.path().join("work/cancel_lab");
+    // Cancel after 7 checks (past tiny.bin and midway through big.img's 256 KiB chunks)
+    let cancel_sink = RecordingCancelSink::new(Some(8));
+    let err = engine
+        .import_source_sync(
+            "cancel_lab",
+            &ImportRequest {
+                source_path: zip_src.display().to_string(),
+                source_name: None,
+                auto_unpack: Some(false),
+            },
+            &cancel_sink,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, CkError::Canceled),
+        "expected Canceled, got {err:?}"
+    );
+    assert!(
+        !cancel_work.join("big.img").exists(),
+        "partial output file big.img must be cleaned up on cancel"
+    );
+}
+
+fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_partition_update(name: &str, size: u64) -> Vec<u8> {
+    let mut part_info = Vec::new();
+    part_info.push(0x08); // field 1: size
+    encode_varint(size, &mut part_info);
+
+    let mut msg = Vec::new();
+    msg.push(0x0A); // field 1: partition_name
+    encode_varint(name.len() as u64, &mut msg);
+    msg.extend_from_slice(name.as_bytes());
+    msg.push(0x3A); // field 7: new_partition_info
+    encode_varint(part_info.len() as u64, &mut msg);
+    msg.extend_from_slice(&part_info);
+    msg
+}
+
+fn build_minimal_payload_bin(partitions: &[(&str, u64)]) -> Vec<u8> {
+    let mut manifest = Vec::new();
+    manifest.push(0x18); // field 3: block_size
+    encode_varint(4096, &mut manifest);
+    for &(name, size) in partitions {
+        let pu = encode_partition_update(name, size);
+        manifest.push(0x6A); // field 13: partitions
+        encode_varint(pu.len() as u64, &mut manifest);
+        manifest.extend_from_slice(&pu);
+    }
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"CrAU");
+    payload.extend_from_slice(&2u64.to_be_bytes());
+    payload.extend_from_slice(&(manifest.len() as u64).to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&manifest);
+    payload
+}
+
+#[test]
+fn inspect_file_full_ota_zip_and_non_ota_zip() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+
+    // 1. OTA ZIP with stored payload.bin
+    let ota_zip = tmp.path().join("hyperos4_ota.zip");
+    {
+        let payload =
+            build_minimal_payload_bin(&[("boot", 4096), ("system", 8192), ("vendor", 4096)]);
+        let mut zw = ZipWriter::new(File::create(&ota_zip).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zw.start_file("payload.bin", opts).unwrap();
+        zw.write_all(&payload).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let inspected = engine.inspect_file(&ota_zip, false).unwrap();
+    assert_eq!(inspected.format, "zip");
+    assert!(inspected
+        .details
+        .iter()
+        .any(|r| r.key == "OTA Payload: Version" && r.value == "2"));
+    assert!(inspected
+        .details
+        .iter()
+        .any(|r| r.key == "OTA Payload: Block Size" && r.value == "4096 B"));
+    assert!(inspected.details.iter().any(|r| {
+        r.key == "OTA Payload: Partitions"
+            && r.value.contains('3')
+            && r.value.contains("boot")
+            && r.value.contains("system")
+            && r.value.contains("vendor")
+    }));
+
+    // 2. Ordinary non-OTA ZIP gracefully succeeds without OTA Payload rows
+    let plain_zip = tmp.path().join("plain.zip");
+    {
+        let mut zw = ZipWriter::new(File::create(&plain_zip).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zw.start_file("hello.txt", opts).unwrap();
+        zw.write_all(b"world").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let plain_inspected = engine.inspect_file(&plain_zip, false).unwrap();
+    assert_eq!(plain_inspected.format, "zip");
+    assert!(!plain_inspected
+        .details
+        .iter()
+        .any(|r| r.key.starts_with("OTA Payload:")));
+}
+
+#[test]
+fn fastboot_tgz_auto_flattens_wrapper_and_filters_scripts() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    let sink = NoopSink::new();
+    engine.create_project("fastboot_lab").unwrap();
+    let work_dir = tmp.path().join("work/fastboot_lab");
+
+    // Build synthetic Xiaomi Fastboot .tgz:
+    //   device_images_1.0/images/boot.img
+    //   device_images_1.0/images/super.img
+    //   device_images_1.0/images/rawprogram0.xml
+    //   device_images_1.0/flash_all.sh
+    //   device_images_1.0/flash_guide.html
+    let tgz_path = tmp.path().join("device_images_1.0.tgz");
+    {
+        let f = File::create(&tgz_path).unwrap();
+        let enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(enc);
+
+        let entries: &[(&str, &[u8])] = &[
+            (
+                "device_images_1.0/images/boot.img",
+                b"ANDROID!fastboot_boot",
+            ),
+            ("device_images_1.0/images/super.img", b"super_image_bytes"),
+            (
+                "device_images_1.0/images/rawprogram0.xml",
+                b"<data><program filename=\"super.img\" /></data>",
+            ),
+            (
+                "device_images_1.0/flash_all.sh",
+                b"#!/bin/sh\nfastboot flash boot boot.img\n",
+            ),
+            ("device_images_1.0/flash_guide.html", b"<html>flash</html>"),
+        ];
+        for &(rel, payload) in entries {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, rel, payload).unwrap();
+        }
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+
+    let imported = engine
+        .import_source_sync(
+            "fastboot_lab",
+            &ImportRequest {
+                source_path: tgz_path.display().to_string(),
+                source_name: None,
+                auto_unpack: Some(false),
+            },
+            &sink,
+        )
+        .unwrap();
+    assert!(!imported.is_empty());
+
+    // Wrapper folder was removed and real partition images live directly in work_dir
+    assert!(!work_dir.join("device_images_1.0").exists());
+    assert!(work_dir.join("boot.img").is_file());
+    assert!(work_dir.join("super.img").is_file());
+
+    // scan_partitions exposes boot.img and super.img while hiding flash_all.sh, rawprogram0.xml, flash_guide.html
+    let parts = engine.scan_partitions("fastboot_lab").unwrap();
+    let names: Vec<&str> = parts.iter().map(|p| p.file_name.as_str()).collect();
+    assert!(names.contains(&"boot.img"), "got {names:?}");
+    assert!(names.contains(&"super.img"), "got {names:?}");
+    assert!(!names.contains(&"flash_all.sh"));
+    assert!(!names.contains(&"rawprogram0.xml"));
+    assert!(!names.contains(&"flash_guide.html"));
+    assert!(!names.contains(&"device_images_1.0"));
+    assert_eq!(parts.len(), 2);
+}
+
+#[test]
+fn parse_device_build_info_miui13_fallbacks() {
+    let tmp = tempdir().unwrap();
+    let work_dir = tmp.path();
+
+    fs::create_dir_all(work_dir.join("system/system")).unwrap();
+    fs::create_dir_all(work_dir.join("vendor")).unwrap();
+    fs::create_dir_all(work_dir.join("odm/etc")).unwrap();
+
+    fs::write(
+        work_dir.join("system/system/build.prop"),
+        "\
+ro.miui.ui.version.name=V130
+ro.build.version.release=12
+ro.build.version.sdk=31
+",
+    )
+    .unwrap();
+
+    fs::write(
+        work_dir.join("vendor/build.prop"),
+        "\
+ro.vendor.build.security_patch=2023-06-01
+ro.product.vendor.brand=Xiaomi
+ro.product.vendor.device=thor
+",
+    )
+    .unwrap();
+
+    fs::write(
+        work_dir.join("odm/etc/build.prop"),
+        "\
+ro.odm.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi
+",
+    )
+    .unwrap();
+
+    let info = parse_device_build_info(work_dir);
+    assert_eq!(info.os_version.as_deref(), Some("MIUI 13"));
+    assert_eq!(info.security_patch.as_deref(), Some("2023-06-01"));
+    assert_eq!(info.abi.as_deref(), Some("arm64-v8a,armeabi-v7a,armeabi"));
+    assert_eq!(info.brand.as_deref(), Some("Xiaomi"));
+    assert_eq!(info.device.as_deref(), Some("thor"));
+
+    // Verify MIUI 12.5 and MIUI 14 formatting as well
+    fs::write(
+        work_dir.join("system/system/build.prop"),
+        "ro.miui.ui.version.name=V125\n",
+    )
+    .unwrap();
+    assert_eq!(
+        parse_device_build_info(work_dir).os_version.as_deref(),
+        Some("MIUI 12.5")
+    );
+
+    fs::write(
+        work_dir.join("system/system/build.prop"),
+        "ro.miui.ui.version.name=V140\n",
+    )
+    .unwrap();
+    assert_eq!(
+        parse_device_build_info(work_dir).os_version.as_deref(),
+        Some("MIUI 14")
+    );
+}
+
+#[test]
+fn host_junk_filtered_in_scan_partitions_and_pack_rom_zip() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    let sink = NoopSink::new();
+    engine.create_project("hygiene_lab").unwrap();
+    let work_dir = tmp.path().join("work/hygiene_lab");
+
+    fs::write(work_dir.join("boot.img"), b"ANDROID!fakeboot").unwrap();
+    fs::write(work_dir.join(".DS_Store"), b"mac").unwrap();
+    fs::write(work_dir.join("._boot.img"), b"appledouble").unwrap();
+    fs::write(work_dir.join("Thumbs.db"), b"win").unwrap();
+    fs::write(work_dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+    fs::create_dir_all(work_dir.join("__MACOSX")).unwrap();
+    fs::write(work_dir.join("__MACOSX/._boot.img"), b"fork").unwrap();
+
+    let parts = engine.scan_partitions("hygiene_lab").unwrap();
+    let names: Vec<&str> = parts.iter().map(|p| p.file_name.as_str()).collect();
+    assert_eq!(names, vec!["boot.img"]);
+
+    let zip_out = engine
+        .pack_rom_zip_sync(
+            "hygiene_lab",
+            &PackZipRequest {
+                output_path: None,
+                hybrid_mode: false,
+                device_code: None,
+                zstd_threshold_mb: None,
+            },
+            &sink,
+        )
+        .unwrap();
+    let mut zr = zip::ZipArchive::new(File::open(&zip_out).unwrap()).unwrap();
+    let mut entry_names = Vec::new();
+    for i in 0..zr.len() {
+        entry_names.push(zr.by_index(i).unwrap().name().to_string());
+    }
+    assert!(
+        entry_names.iter().any(|n| n == "boot.img"),
+        "{entry_names:?}"
+    );
+    for junk in [
+        ".DS_Store",
+        "._boot.img",
+        "__MACOSX",
+        "Thumbs.db",
+        "desktop.ini",
+    ] {
+        assert!(
+            !entry_names.iter().any(|n| n.contains(junk)),
+            "junk leaked into ROM ZIP: {junk} in {entry_names:?}"
+        );
+    }
+}
+
+#[test]
+fn import_source_uses_source_name_hint_for_extensionless_fd_path() {
+    let tmp = tempdir().unwrap();
+    let engine = KitchenEngine::with_work_root(tmp.path().join("work"));
+    let sink = NoopSink::new();
+    engine.create_project("fd_lab").unwrap();
+    let work_dir = tmp.path().join("work/fd_lab");
+
+    // Simulate `/proc/self/fd/74`: extensionless file path whose display name is `.tgz`
+    let fd_like_path = tmp.path().join("74");
+    {
+        let f = File::create(&fd_like_path).unwrap();
+        let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        let payload = b"ANDROID!bootdata";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(payload.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "songyuan_fb/images/boot.img", &payload[..])
+            .unwrap();
+        let gz = builder.into_inner().unwrap();
+        gz.finish().unwrap();
+    }
+
+    let imported = engine
+        .import_source_sync(
+            "fd_lab",
+            &ImportRequest {
+                source_path: fd_like_path.display().to_string(),
+                source_name: Some("Songyuan_Images.tgz".to_string()),
+                auto_unpack: Some(false),
+            },
+            &sink,
+        )
+        .unwrap();
+    assert!(!imported.is_empty());
+    assert!(work_dir.join("boot.img").is_file());
+    assert!(!work_dir.join("74").exists());
+}

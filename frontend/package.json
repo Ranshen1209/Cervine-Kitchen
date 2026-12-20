@@ -1,0 +1,22 @@
+{
+  "name": "cervine-kitchen-frontend",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Cervine Kitchen ROM engineering workbench frontend (zero runtime dependencies).",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}

@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ck-common",
+    "crates/ck-storage",
+    "crates/ck-ota",
+    "crates/ck-fs",
+    "crates/ck-media",
+    "crates/ck-oem",
+    "crates/ck-engine",
+    "crates/ck-android-ffi",
+    "crates/ck-cli",
+    "crates/ck-desktop",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+uniffi = "0.29"
+
+# Internal crates
+ck-common = { path = "crates/ck-common" }
+ck-storage = { path = "crates/ck-storage" }
+ck-ota = { path = "crates/ck-ota" }
+ck-fs = { path = "crates/ck-fs" }
+ck-media = { path = "crates/ck-media" }
+ck-oem = { path = "crates/ck-oem" }
+ck-engine = { path = "crates/ck-engine" }
+
+# Error & serialization
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Parallelism & async
+rayon = "1.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+parking_lot = "0.12"
+
+# Hashing & checksums
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+crc32fast = "1.4"
+crc32c = "0.6"
+hex = "0.4"
+
+# Compression & archives
+brotli = "7"
+zstd = { version = "0.13", features = ["zstdmt"] }
+lz4_flex = "0.11"
+flate2 = "1"
+bzip2 = "0.5"
+lzma-rust2 = { version = "0.13", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
+zip = { version = "2.2", default-features = false, features = ["deflate", "zstd", "bzip2"] }
+tar = "0.4"
+
+# Binary / FS / regex / CLI / HTTP / Desktop
+byteorder = "1.5"
+walkdir = "2.5"
+regex = "1.11"
+uuid = { version = "1.11", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg"] }
+clap = { version = "4.5", features = ["derive"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3.14"
+rust-embed = "8.5"
+mime_guess = "2"
+rfd = "0.15"
+tao = "0.31"
+wry = "0.48"
+open = "5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
